@@ -5,3 +5,4 @@ streamlit-folium
 pandas
 geopandas
 scikit-learn
+requests
