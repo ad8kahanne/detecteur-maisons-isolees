@@ -30,6 +30,7 @@ from sklearn.neighbors import NearestNeighbors
 warnings.filterwarnings("ignore")
 st.set_page_config(page_title="Haven Radar | Maisons isolées en pleine nature", layout="wide")
 
+IS_MOBILE = "Mobi" in (st.context.headers.get("User-Agent") or "")
 IGN_WFS_URL = "https://data.geopf.fr/wfs/ows"
 IGN_WFS_PAGE_SIZE = 1000
 IGN_MAX_PARALLEL_REQUESTS = 6
@@ -710,24 +711,33 @@ def render_photo_gallery():
         try:
             photos = fetch_commons_photos()
         except (requests.exceptions.RequestException, ValueError):
-            return
-    figures = []
-    for photo in photos:
-        image = (
-            f'<img src="{html.escape(photo["src"], quote=True)}" '
-            'alt="Vieille bâtisse en pierre à restaurer">'
-        )
-        caption = ""
-        if photo["credit"]:
-            caption = (
-                f'<figcaption><a href="{html.escape(photo["page"], quote=True)}" '
-                f'target="_blank">{html.escape(photo["credit"])}, Wikimedia Commons</a></figcaption>'
-            )
-        figures.append(f"<figure>{image}{caption}</figure>")
+            return []
+    figures = "".join(
+        f'<figure><img src="{html.escape(photo["src"], quote=True)}" '
+        'alt="Vieille bâtisse en pierre à restaurer"></figure>'
+        for photo in photos
+    )
     st.markdown(
-        f'<div class="haven-gallery count-{len(figures)}">{"".join(figures)}</div>',
+        f'<div class="haven-gallery count-{len(photos)}">{figures}</div>',
         unsafe_allow_html=True,
     )
+    return photos
+
+
+def render_photo_credits(photos):
+    """La licence CC BY-SA impose de citer les auteurs : une ligne repliée suffit."""
+    links = "".join(
+        f'<li><a href="{html.escape(photo["page"], quote=True)}" target="_blank">'
+        f'{html.escape(photo["credit"])}</a></li>'
+        for photo in photos
+        if photo["credit"]
+    )
+    if links:
+        st.markdown(
+            '<details class="haven-credits"><summary>Crédits photos (Wikimedia Commons)'
+            f"</summary><ul>{links}</ul></details>",
+            unsafe_allow_html=True,
+        )
 
 
 def fetch_ign_layer(
@@ -1183,7 +1193,7 @@ def commune_search():
                         key=f"commune_suggestion_{suggestion[1]}_{suggestion[0]}_{position}",
                         on_click=apply_commune_suggestion,
                         args=(suggestion,),
-                        use_container_width=True,
+                        width="stretch",
                     )
                 if in_history:
                     with remove_column:
@@ -1196,7 +1206,7 @@ def commune_search():
                             help="Supprimer cette commune de l'historique",
                             on_click=remove_search_history_entry,
                             args=(suggestion,),
-                            use_container_width=True,
+                            width="stretch",
                         )
         if total > len(suggestions):
             st.caption(f"{total:,} communes correspondent : continuez à taper.".replace(",", " "))
@@ -1265,7 +1275,7 @@ def build_haven_base_map(commune_boundary, commune_center):
         primary_length_unit="meters",
         secondary_length_unit="kilometers",
     ).add_to(map_widget)
-    folium.LayerControl(position="topright", collapsed=False).add_to(map_widget)
+    folium.LayerControl(position="topright", collapsed=IS_MOBILE).add_to(map_widget)
 
     haven_marker_style = MacroElement()
     haven_marker_style._template = Template(
@@ -1392,7 +1402,7 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
     map_data = st_folium(
         map_widget,
         width="100%",
-        height=700,
+        height=460 if IS_MOBILE else 700,
         key="main_map",
         returned_objects=["last_geocoder_result"],
         feature_group_to_add=result_layer,
@@ -1486,12 +1496,8 @@ st.markdown("""
     .haven-gallery.count-2 figure, .haven-gallery.count-3 figure:not(:first-child) { grid-column: span 2; }
     .haven-gallery.count-4 figure:last-child { grid-column: span 2; }
     .haven-gallery img { width: 100%; height: 100%; object-fit: cover; }
-    .haven-gallery figcaption {
-        position: absolute; left: 0; right: 0; bottom: 0;
-        padding: 0.2rem 0.5rem; background: rgba(0, 0, 0, 0.55);
-        font-size: 0.68rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    }
-    .haven-gallery figcaption a { color: #ffffff; text-decoration: none; }
+    .haven-credits { font-size: 0.75rem; opacity: 0.6; margin-top: 0.8rem; }
+    .haven-credits summary { cursor: pointer; }
     .haven-steps {
         display: grid;
         grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1505,11 +1511,26 @@ st.markdown("""
     .haven-steps span { opacity: 0.8; font-size: 0.94rem; line-height: 1.5; }
     .haven-note { font-size: 0.85rem; opacity: 0.7; margin-top: 0.6rem; }
     @media (max-width: 760px) {
+        .block-container { padding: 3rem 0.8rem 2rem; }
         .haven-hero, .haven-steps { grid-template-columns: minmax(0, 1fr); }
-        .haven-hero-text { padding: 1.5rem; }
-        .haven-hero > svg { min-height: 0; height: 150px; }
+        .haven-hero-text { padding: 1.2rem 1.1rem; }
+        .haven-hero .haven-title { font-size: 1.5rem; margin-bottom: 0.7rem; }
+        .haven-hero p { font-size: 0.95rem; }
+        .haven-hero > svg { min-height: 0; height: 140px; }
+        .haven-hero.compact .haven-hero-text { padding: 0.8rem 1rem; }
+        .haven-hero.compact .haven-title { font-size: 1.05rem; }
         .haven-hero.compact > svg { display: none; }
-        .haven-gallery { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: 140px; }
+        .haven-gallery { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: auto; }
+        .haven-gallery figure { height: 130px; }
+        .haven-gallery figure:first-child { grid-row: span 1; height: 210px; }
+        .haven-steps { gap: 0.9rem; }
+        /* La croix de l'historique reste à côté du nom au lieu de passer dessous. */
+        div.st-key-commune-suggestions div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: 0.4rem; }
+        div.st-key-commune-suggestions div[data-testid="stColumn"] { min-width: 0 !important; }
+        div.st-key-commune-suggestions div[data-testid="stColumn"]:first-child { flex: 1 1 auto !important; }
+        div.st-key-commune-suggestions div[data-testid="stColumn"]:last-child { flex: 0 0 3rem !important; }
+        /* 16 px évite que l'iPhone zoome à la saisie. */
+        div[data-testid="stTextInput"] input { font-size: 16px; }
     }
     div[data-testid="stButton"] button[data-testid="stBaseButton-secondary"] {
         background: transparent;
@@ -1652,26 +1673,33 @@ def render_header(compact):
         f'</div>{illustration}</div>',
         unsafe_allow_html=True,
     )
-    if not compact:
-        render_photo_gallery()
-        st.markdown(
-            '<div class="haven-steps">'
-            '<div><strong>Choisissez une commune</strong><span>Tapez ses premières lettres '
-            'puis cliquez sur son nom : la recherche démarre aussitôt.</span></div>'
-            '<div><strong>Réglez l\'isolement</strong><span>Distance aux routes, rayon '
-            'sans voisins et nombre de maisons acceptées dans un même groupe.</span></div>'
-            '<div><strong>Explorez la carte</strong><span>Vue satellite, photos aériennes '
-            'anciennes, itinéraire avec Google Maps ou Waze, export CSV.</span></div>'
-            '</div>'
-            '<div class="haven-note">Les lieux repérés sont calculés à partir des données '
-            'IGN. Ce ne sont pas des annonces : leur disponibilité à la vente et leur '
-            'environnement restent à vérifier.</div>',
-            unsafe_allow_html=True,
-        )
+
+
+def render_welcome():
+    photos = render_photo_gallery()
+    st.markdown(
+        '<div class="haven-steps">'
+        '<div><strong>Choisissez une commune</strong><span>Tapez ses premières lettres '
+        'puis cliquez sur son nom : la recherche démarre aussitôt.</span></div>'
+        '<div><strong>Réglez l\'isolement</strong><span>Distance aux routes, rayon '
+        'sans voisins et nombre de maisons acceptées dans un même groupe.</span></div>'
+        '<div><strong>Explorez la carte</strong><span>Vue satellite, photos aériennes '
+        'anciennes, itinéraire avec Google Maps ou Waze, export CSV.</span></div>'
+        '</div>'
+        '<div class="haven-note">Les lieux repérés sont calculés à partir des données '
+        'IGN. Ce ne sont pas des annonces : leur disponibilité à la vente et leur '
+        'environnement restent à vérifier.</div>',
+        unsafe_allow_html=True,
+    )
+    render_photo_credits(photos)
+
 
 # --- BARRE LATÉRALE ---
-with st.sidebar:
-    st.header("Votre recherche")
+header_slot = st.container()
+search_panel = st.container() if IS_MOBILE else st.sidebar
+with search_panel:
+    if not IS_MOBILE:
+        st.header("Votre recherche")
     commune_search()
     commune_in = st.session_state.selected_commune
     if commune_in and not st.session_state.get("commune_query"):
@@ -1681,58 +1709,65 @@ with st.sidebar:
         )
     lancer_scan = st.button(
         "Lancer la recherche",
-        use_container_width=True,
+        width="stretch",
         type="primary",
         on_click=record_search_history,
     )
     lancer_scan_voisins = st.button(
         "Inclure les communes limitrophes",
         help="Recherche dans la commune sélectionnée et dans toutes celles qui la touchent.",
-        use_container_width=True,
+        width="stretch",
         on_click=record_search_history,
     )
-    st.subheader("Niveau d'isolement")
-    with st.container(key="search-profiles"):
-        for profile_key, profile_name, distance_from_route, isolation_radius in SEARCH_PROFILES:
-            st.button(
-                profile_name,
-                key=f"search-profile-{profile_key}",
-                help=(
-                    f"Distance minimale aux routes : {distance_from_route} m. "
-                    f"Rayon de voisinage : {isolation_radius} m."
-                ),
-                on_click=apply_search_profile,
-                args=(distance_from_route, isolation_radius),
-                use_container_width=True,
-                type="secondary",
-            )
-    dist_route_val = st.slider(
-        "Distance aux routes (m)",
-        0,
-        300,
-        key="dist_route_val",
-    )
-    rayon_iso_val = st.slider(
-        "Rayon sans voisins (m)",
-        0,
-        MAX_ISOLATION_RADIUS_M,
-        key="rayon_iso_val",
-    )
-    taille_groupe_max = st.number_input(
-        "Maisons au maximum par groupe isolé",
-        1,
-        13,
-        key="taille_groupe_max",
-    )
+    if IS_MOBILE:
+        settings_panel = st.expander("Réglages d'isolement")
+    else:
+        st.subheader("Niveau d'isolement")
+        settings_panel = st.container()
+    with settings_panel:
+        with st.container(key="search-profiles"):
+            for profile_key, profile_name, distance_from_route, isolation_radius in SEARCH_PROFILES:
+                st.button(
+                    profile_name,
+                    key=f"search-profile-{profile_key}",
+                    help=(
+                        f"Distance minimale aux routes : {distance_from_route} m. "
+                        f"Rayon de voisinage : {isolation_radius} m."
+                    ),
+                    on_click=apply_search_profile,
+                    args=(distance_from_route, isolation_radius),
+                    width="stretch",
+                    type="secondary",
+                )
+        dist_route_val = st.slider(
+            "Distance aux routes (m)",
+            0,
+            300,
+            key="dist_route_val",
+        )
+        rayon_iso_val = st.slider(
+            "Rayon sans voisins (m)",
+            0,
+            MAX_ISOLATION_RADIUS_M,
+            key="rayon_iso_val",
+        )
+        taille_groupe_max = st.number_input(
+            "Maisons au maximum par groupe isolé",
+            1,
+            13,
+            key="taille_groupe_max",
+        )
 
-render_header(
-    compact=bool(
-        lancer_scan
-        or lancer_scan_voisins
-        or st.session_state.get("scan_requested_for_app")
-        or st.session_state.last_res is not None
-    )
+show_welcome = not (
+    lancer_scan
+    or lancer_scan_voisins
+    or st.session_state.get("scan_requested_for_app")
+    or st.session_state.last_res is not None
 )
+with header_slot:
+    render_header(compact=not show_welcome)
+if show_welcome:
+    render_welcome()
 
 # --- TÉLÉCHARGEMENT DES DONNÉES ---
 scan_from_suggestion = st.session_state.pop("scan_requested_for_app", False)
