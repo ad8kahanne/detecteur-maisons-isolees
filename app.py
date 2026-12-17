@@ -1,3 +1,4 @@
+import base64
 import copy
 import html
 import hashlib
@@ -5,16 +6,17 @@ import json
 import os
 import pickle
 import queue
+import re
 import tempfile
 import threading
 import time
+import unicodedata
 import warnings
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 import folium
 import geopandas as gpd
-import osmnx as ox
 import pandas as pd
 import requests
 import streamlit as st
@@ -34,6 +36,23 @@ IGN_MAX_PARALLEL_REQUESTS = 6
 IGN_REQUEST_SLOTS = threading.BoundedSemaphore(IGN_MAX_PARALLEL_REQUESTS)
 IGN_THREAD_LOCAL = threading.local()
 GEO_API_COMMUNES_URL = "https://geo.api.gouv.fr/communes"
+COMMUNE_INDEX_PATH = Path(__file__).resolve().parent / "cache" / "communes.json"
+COMMUNE_INDEX_MAX_AGE_S = 30 * 24 * 3600
+MAX_COMMUNE_SUGGESTIONS = 40
+# Déposez vos propres images dans ce dossier pour remplacer celles de Wikimedia Commons.
+LOCAL_PHOTOS_DIR = Path(__file__).resolve().parent / "photos"
+COMMONS_API_URL = "https://commons.wikimedia.org/w/api.php"
+COMMONS_HEADERS = {"User-Agent": "HavenRadar/1.0 (application locale de recherche)"}
+COMMONS_PHOTOS = (
+    "File:2017-04 Le Teilleul abandoned house 01.jpg",
+    "File:Ferme Rudel, Sainte-Eulalie, Ardèche, France 01.jpg",
+    "File:2017-04 Le Teilleul abandoned house 06.jpg",
+    "File:Villiers-en-Bière Fortoiseau ruines de la ferme du château.jpg",
+    "File:Chaumière Saint-Philbert2.jpg",
+    "File:Maison-cevenole.JPG",
+)
+COMMONS_FALLBACK_CATEGORY = "Category:Abandoned houses in France"
+PHOTO_COUNT = 5
 MAX_ISOLATION_RADIUS_M = 600
 SEARCH_BORDER_BUFFER_M = 800
 MAX_MAP_ZOOM = 22
@@ -215,57 +234,6 @@ def persist_hidden_havens():
         save_persistent_active_state(active_scan_state)
 
 
-def resolve_commune(commune_name, department_code, status=None):
-    commune_name = commune_name.strip()
-    department_code = department_code.strip().upper()
-    params = {
-        "nom": commune_name,
-        "fields": "nom,code,codeDepartement,departement",
-        "format": "json",
-        "limit": 100,
-    }
-    if department_code:
-        params["codeDepartement"] = department_code
-
-    response = request_geo_api(params, status=status)
-    matches = response.json()
-    if not isinstance(matches, list):
-        raise ValueError("Réponse invalide du service de recherche des communes.")
-
-    exact_matches = [
-        match for match in matches
-        if match.get("nom", "").casefold() == commune_name.casefold()
-    ]
-    if len(exact_matches) > 1:
-        choices = ", ".join(
-            f"{match['nom']} ({match['codeDepartement']})" for match in exact_matches
-        )
-        raise ValueError(f"Plusieurs communes correspondent : {choices}. Précisez le département.")
-    if not exact_matches:
-        if department_code:
-            raise ValueError(
-                f"Aucune commune nommée « {commune_name} » trouvée dans le département "
-                f"{department_code}."
-            )
-        raise ValueError(
-            f"Aucune commune nommée exactement « {commune_name} » trouvée. "
-            "Vérifiez l'orthographe ou précisez son code département."
-        )
-
-    match = exact_matches[0]
-    department_name = match.get("departement", {}).get("nom")
-    code = match.get("code")
-    resolved_department_code = match.get("codeDepartement")
-    if not department_name or not code or not resolved_department_code:
-        raise ValueError("Les informations administratives de cette commune sont incomplètes.")
-    return {
-        "name": match["nom"],
-        "code": code,
-        "department_code": resolved_department_code,
-        "department_name": department_name,
-    }
-
-
 def request_geo_api(params, timeout=(10, 45), status=None):
     max_attempts = 3
     for attempt in range(1, max_attempts + 1):
@@ -293,23 +261,130 @@ def request_geo_api(params, timeout=(10, 45), status=None):
             time.sleep(attempt)
 
 
-def resolve_commune_query(commune_name, department_code):
-    commune = resolve_commune(commune_name, department_code)
-    return f"{commune['name']}, {commune['department_name']}, France"
+def normalize_name(text):
+    """Ignore majuscules, accents, tirets et apostrophes ; « st » vaut « saint »."""
+    text = text.casefold().replace("œ", "oe").replace("æ", "ae")
+    text = "".join(
+        char for char in unicodedata.normalize("NFKD", text)
+        if not unicodedata.combining(char)
+    )
+    text = " ".join(re.split(r"[\s\-'’]+", text)).strip()
+    text = re.sub(r"\bste (?=\w)", "sainte ", text)
+    return re.sub(r"\bst (?=\w)", "saint ", text)
 
 
-def fetch_touching_communes(commune_name, department_code, status):
+def read_commune_file():
+    try:
+        with COMMUNE_INDEX_PATH.open(encoding="utf-8") as index_file:
+            return json.load(index_file)
+    except (OSError, ValueError):
+        return None
+
+
+@st.cache_resource(ttl=24 * 3600, show_spinner="Chargement de la liste des communes...")
+def load_commune_index():
+    """Toutes les communes de France, chargées une fois puis cherchées en mémoire."""
+    communes = read_commune_file()
+    is_fresh = (
+        communes is not None
+        and time.time() - COMMUNE_INDEX_PATH.stat().st_mtime < COMMUNE_INDEX_MAX_AGE_S
+    )
+    if not is_fresh:
+        try:
+            downloaded = request_geo_api(
+                {
+                    "fields": "nom,code,codeDepartement,departement,population",
+                    "format": "json",
+                },
+                timeout=(5, 30),
+            ).json()
+            if not isinstance(downloaded, list) or not downloaded:
+                raise ValueError("Liste des communes vide ou invalide.")
+        except (requests.exceptions.RequestException, ValueError):
+            if communes is None:
+                raise
+        else:
+            communes = downloaded
+            try:
+                COMMUNE_INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
+                temporary_path = COMMUNE_INDEX_PATH.with_suffix(".tmp")
+                temporary_path.write_text(
+                    json.dumps(communes, ensure_ascii=False), encoding="utf-8"
+                )
+                os.replace(temporary_path, COMMUNE_INDEX_PATH)
+            except OSError:
+                pass  # La liste reste disponible en mémoire.
+    return [
+        {
+            "key": normalize_name(commune["nom"]),
+            "name": commune["nom"],
+            "code": commune["code"],
+            "department_code": commune["codeDepartement"],
+            "department_name": (commune.get("departement") or {}).get("nom", ""),
+            "population": commune.get("population") or 0,
+        }
+        for commune in communes
+        if commune.get("nom") and commune.get("code") and commune.get("codeDepartement")
+    ]
+
+
+def get_commune_index():
+    try:
+        return load_commune_index()
+    except (requests.exceptions.RequestException, ValueError, OSError):
+        return []
+
+
+def search_communes(query, index):
+    """Nom exact, puis début du nom, début d'un mot, et enfin n'importe où."""
+    wanted = normalize_name(query)
+    if not wanted:
+        return []
+    ranked = []
+    for commune in index:
+        key = commune["key"]
+        if wanted not in key:
+            continue
+        if key == wanted:
+            rank = 0
+        elif key.startswith(wanted):
+            rank = 1
+        elif f" {wanted}" in key:
+            rank = 2
+        else:
+            rank = 3
+        ranked.append((rank, -commune["population"], key, commune["department_code"], commune))
+    ranked.sort(key=lambda item: item[:4])
+    return [item[4] for item in ranked]
+
+
+def matching_communes(name, department_code, index):
+    wanted = normalize_name(name)
+    return [
+        commune for commune in index
+        if commune["key"] == wanted
+        and (not department_code or commune["department_code"] == department_code)
+    ]
+
+
+def fetch_selected_commune(commune_name, department_code, status):
+    """Retrouve une commune et son contour officiel dans les données IGN."""
     commune_name = commune_name.strip()
     department_code = department_code.strip().upper()
     status.update(label="Recherche de la commune dans les données IGN...")
-    escaped_name = commune_name.replace("'", "''")
-    commune_filter = f"nom_officiel ILIKE '{escaped_name}'"
-    if department_code:
-        escaped_department_code = department_code.replace("'", "''")
-        commune_filter += (
-            " AND code_insee_du_departement = "
-            f"'{escaped_department_code}'"
-        )
+    known = matching_communes(commune_name, department_code, get_commune_index())
+    insee_code = known[0]["code"] if len(known) == 1 else None
+    if insee_code:
+        commune_filter = f"code_insee = '{insee_code}'"
+    else:
+        escaped_name = commune_name.replace("'", "''")
+        commune_filter = f"nom_officiel ILIKE '{escaped_name}'"
+        if department_code:
+            escaped_department_code = department_code.replace("'", "''")
+            commune_filter += (
+                " AND code_insee_du_departement = "
+                f"'{escaped_department_code}'"
+            )
 
     commune_boundaries = fetch_ign_layer(
         None,
@@ -331,17 +406,22 @@ def fetch_touching_communes(commune_name, department_code, status):
     ):
         raise ValueError("La commune sélectionnée est introuvable dans les données IGN.")
 
-    selected_rows = commune_boundaries[
-        commune_boundaries["nom_officiel"].map(
-            lambda name: isinstance(name, str)
-            and name.casefold() == commune_name.casefold()
-        )
-    ]
-    if department_code:
-        selected_rows = selected_rows[
-            selected_rows["code_insee_du_departement"].astype(str).str.upper()
-            == department_code
+    if insee_code:
+        selected_rows = commune_boundaries[
+            commune_boundaries["code_insee"] == insee_code
         ]
+    else:
+        selected_rows = commune_boundaries[
+            commune_boundaries["nom_officiel"].map(
+                lambda name: isinstance(name, str)
+                and name.casefold() == commune_name.casefold()
+            )
+        ]
+        if department_code:
+            selected_rows = selected_rows[
+                selected_rows["code_insee_du_departement"].astype(str).str.upper()
+                == department_code
+            ]
     if selected_rows.empty:
         raise ValueError(
             f"Aucune commune nommée « {commune_name} » "
@@ -370,6 +450,13 @@ def fetch_touching_communes(commune_name, department_code, status):
     selected_boundary = selected_rows.geometry.union_all()
     if selected_boundary.is_empty or not selected_boundary.is_valid:
         raise ValueError("Le contour de la commune sélectionnée est invalide.")
+    return selected, selected_boundary
+
+
+def fetch_touching_communes(commune_name, department_code, status):
+    selected, selected_boundary = fetch_selected_commune(
+        commune_name, department_code, status
+    )
 
     status.update(label="Recherche des communes limitrophes...")
     nearby_communes = fetch_ign_layer(
@@ -540,6 +627,107 @@ def request_ign_page(params, type_name, label, status):
     except (TypeError, ValueError):
         total_features = None
     return page, total_features
+
+
+def strip_tags(text):
+    return html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
+
+
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def fetch_commons_photos():
+    def query(extra):
+        response = requests.get(
+            COMMONS_API_URL,
+            params={
+                "action": "query",
+                "format": "json",
+                "prop": "imageinfo",
+                "iiprop": "url|extmetadata|mime",
+                "iiurlwidth": 960,
+                **extra,
+            },
+            headers=COMMONS_HEADERS,
+            timeout=(3, 8),
+        )
+        response.raise_for_status()
+        return list(response.json().get("query", {}).get("pages", {}).values())
+
+    def to_photo(page):
+        info = (page.get("imageinfo") or [{}])[0]
+        if info.get("mime") != "image/jpeg" or not info.get("thumburl"):
+            return None
+        metadata = info.get("extmetadata", {})
+        author = strip_tags(metadata.get("Artist", {}).get("value")) or "auteur non précisé"
+        license_name = strip_tags(metadata.get("LicenseShortName", {}).get("value"))
+        return {
+            "title": page.get("title", ""),
+            "src": info["thumburl"],
+            "page": info.get("descriptionurl", ""),
+            "credit": ", ".join(filter(None, (author[:60], license_name))),
+        }
+
+    pages = {page.get("title"): page for page in query({"titles": "|".join(COMMONS_PHOTOS)})}
+    photos = [to_photo(pages[title]) for title in COMMONS_PHOTOS if title in pages]
+    photos = [photo for photo in photos if photo]
+    if len(photos) < PHOTO_COUNT:
+        extra = query(
+            {
+                "generator": "categorymembers",
+                "gcmtitle": COMMONS_FALLBACK_CATEGORY,
+                "gcmtype": "file",
+                "gcmlimit": 20,
+            }
+        )
+        known = {photo["title"] for photo in photos}
+        for page in extra:
+            photo = to_photo(page)
+            if photo and photo["title"] not in known:
+                photos.append(photo)
+    if not photos:
+        raise ValueError("Aucune photo reçue.")
+    return photos[:PHOTO_COUNT]
+
+
+def load_local_photos():
+    if not LOCAL_PHOTOS_DIR.is_dir():
+        return []
+    mime_types = {".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png", ".webp": "webp"}
+    photos = []
+    for path in sorted(LOCAL_PHOTOS_DIR.iterdir()):
+        kind = mime_types.get(path.suffix.lower())
+        if kind:
+            data = base64.b64encode(path.read_bytes()).decode("ascii")
+            photos.append({"src": f"data:image/{kind};base64,{data}", "page": "", "credit": ""})
+        if len(photos) == PHOTO_COUNT:
+            break
+    return photos
+
+
+def render_photo_gallery():
+    """Occupe la place de la carte tant qu'aucune recherche n'a été lancée."""
+    photos = load_local_photos()
+    if not photos:
+        try:
+            photos = fetch_commons_photos()
+        except (requests.exceptions.RequestException, ValueError):
+            return
+    figures = []
+    for photo in photos:
+        image = (
+            f'<img src="{html.escape(photo["src"], quote=True)}" '
+            'alt="Vieille bâtisse en pierre à restaurer">'
+        )
+        caption = ""
+        if photo["credit"]:
+            caption = (
+                f'<figcaption><a href="{html.escape(photo["page"], quote=True)}" '
+                f'target="_blank">{html.escape(photo["credit"])}, Wikimedia Commons</a></figcaption>'
+            )
+        figures.append(f"<figure>{image}{caption}</figure>")
+    st.markdown(
+        f'<div class="haven-gallery count-{len(figures)}">{"".join(figures)}</div>',
+        unsafe_allow_html=True,
+    )
 
 
 def fetch_ign_layer(
@@ -817,6 +1005,8 @@ if 'search_history' not in st.session_state:
     st.session_state.search_history = []
 if 'selected_commune' not in st.session_state:
     st.session_state.selected_commune = ""
+if 'selected_department' not in st.session_state:
+    st.session_state.selected_department = ""
 if 'scan_data' not in st.session_state:
     st.session_state.scan_data = None
 if 'scan_cache' not in st.session_state:
@@ -850,59 +1040,16 @@ if not st.session_state.get("persistent_scan_state_loaded", False):
                     if isinstance(city_key, str) and isinstance(haven_ids, list)
                 }
             )
-        city_key = active_scan_state.get("city_key")
-        if isinstance(city_key, str):
-            cached_scan = load_persistent_scan_cache(city_key)
-            if cached_scan is not None:
-                st.session_state.scan_cache[city_key] = cached_scan
-                scan_data = cached_scan.get("scan_data")
-                if isinstance(scan_data, dict):
-                    st.session_state.last_city = city_key
-                    st.session_state.scan_data = scan_data
-                    st.session_state.last_commune_boundary = cached_scan.get("boundary")
-                    st.session_state.map_center = cached_scan.get(
-                        "map_center",
-                        scan_data.get("commune_center"),
-                    )
-                    st.session_state.last_res = cached_scan.get("last_res")
-                    st.session_state.scan_filter_settings = cached_scan.get(
-                        "filter_settings"
-                    )
-                    st.session_state.scan_stats = cached_scan.get("scan_stats")
-                    st.session_state.active_scan_state = active_scan_state
-                    st.session_state.selected_commune = active_scan_state.get(
-                        "commune_name",
-                        "",
-                    )
-                    st.session_state["commune_query"] = ""
-                    st.session_state["department_input"] = active_scan_state.get(
-                        "department_code",
-                        "",
-                    )
-                    search_history = active_scan_state.get("search_history", [])
-                    if isinstance(search_history, list):
-                        st.session_state.search_history = [
-                            tuple(entry)
-                            for entry in search_history
-                            if isinstance(entry, (list, tuple)) and len(entry) == 2
-                        ]
-                    filter_settings = active_scan_state.get("filter_settings")
-                    if (
-                        isinstance(filter_settings, list)
-                        and len(filter_settings) == 3
-                        and all(isinstance(value, int) for value in filter_settings)
-                        and 0 <= filter_settings[0] <= 300
-                        and 0 <= filter_settings[1] <= MAX_ISOLATION_RADIUS_M
-                        and 1 <= filter_settings[2] <= 13
-                    ):
-                        st.session_state.dist_route_val = filter_settings[0]
-                        st.session_state.rayon_iso_val = filter_settings[1]
-                        st.session_state.taille_groupe_max = filter_settings[2]
-            else:
-                st.warning(
-                    "La dernière recherche est mémorisée, mais ses données locales "
-                    "ne sont plus disponibles. Relancez la recherche pour cette commune."
-                )
+        # Démarrage neutre : on garde l'historique et les Havens masqués,
+        # mais aucune commune n'est rouverte automatiquement.
+        search_history = active_scan_state.get("search_history", [])
+        if isinstance(search_history, list):
+            st.session_state.search_history = [
+                tuple(entry)
+                for entry in search_history
+                if isinstance(entry, (list, tuple)) and len(entry) == 2
+            ]
+        st.session_state.active_scan_state = active_scan_state
     st.session_state.persistent_scan_state_loaded = True
 
 
@@ -911,26 +1058,52 @@ def apply_search_profile(distance_from_route, isolation_radius):
     st.session_state["rayon_iso_val"] = isolation_radius
 
 
-def format_commune_option(option):
-    if isinstance(option, tuple):
-        name, department = option
-        return f"{name} ({department})" if department else name
-    return option
+def format_commune_option(option, department_names):
+    name, department = option
+    if not department:
+        return name
+    department_name = department_names.get(department, "")
+    return f"{name} ({department} {department_name})".replace(" )", ")")
+
+
+def select_commune(name, department):
+    st.session_state.selected_commune = name
+    st.session_state.selected_department = department
+    st.session_state["commune_query"] = ""
+    entry = (name, department)
+    st.session_state.search_history = [
+        entry,
+        *(
+            previous for previous in st.session_state.search_history
+            # (nom, "") : entrée enregistrée par l'ancienne version, sans département.
+            if previous not in (entry, (name, ""))
+        ),
+    ][:10]
 
 
 def record_search_history():
-    commune = st.session_state.get("commune_query", "")
-    department = st.session_state.get("department_input", "")
-    commune = commune.strip()
-    if not commune:
+    """Au clic sur un bouton : identifie la commune saisie, sans jamais deviner."""
+    st.session_state.commune_error = ""
+    query = st.session_state.get("commune_query", "").strip()
+    if not query:
         return
-    st.session_state.selected_commune = commune
-    st.session_state["commune_query"] = ""
-    entry = (commune, department.strip().upper())
-    st.session_state.search_history = [
-        entry,
-        *(previous for previous in st.session_state.search_history if previous != entry),
-    ][:10]
+    index = get_commune_index()
+    if not index:
+        select_commune(query, "")  # liste indisponible : le service IGN tranchera
+        return
+    matches = matching_communes(query, "", index)
+    if not matches:
+        matches = search_communes(query, index)
+    if len(matches) == 1:
+        select_commune(matches[0]["name"], matches[0]["department_code"])
+    else:
+        st.session_state.selected_commune = ""
+        st.session_state.selected_department = ""
+        st.session_state.commune_error = (
+            "Cliquez sur la commune voulue dans la liste."
+            if matches
+            else f"Aucune commune ne correspond à « {query} »."
+        )
 
 
 def remove_search_history_entry(entry):
@@ -946,71 +1119,87 @@ def remove_search_history_entry(entry):
 
 
 def apply_commune_suggestion(selection):
-    st.session_state["commune_query"] = selection[0]
-    st.session_state["department_input"] = selection[1]
-    record_search_history()
+    name, department = selection
+    if not department:
+        matches = matching_communes(name, "", get_commune_index())
+        if len(matches) == 1:
+            department = matches[0]["department_code"]
+    st.session_state.commune_error = ""
+    select_commune(name, department)
     st.session_state["scan_requested"] = True
 
 
 @st.fragment
 def commune_search():
+    index = get_commune_index()
     query = st.text_input(
-        "Commune :",
-        placeholder="Commencez à taper un nom",
+        "Commune",
+        placeholder="Tapez les premières lettres",
         key="commune_query",
         type="search",
-        live="350ms",
+        live="150ms",
     ).strip()
 
-    recent = [
-        entry for entry in st.session_state.search_history
-        if not query or entry[0].casefold().startswith(query.casefold())
-    ]
-    suggestions = recent
-    if len(query) >= 2:
-        try:
-            matches = fetch_commune_suggestions(query)
-        except requests.exceptions.RequestException as exc:
-            st.warning(f"Suggestions de communes momentanément indisponibles : {exc}")
-        else:
-            prefix = query.casefold()
-            matches.sort(key=lambda entry: not entry[0].casefold().startswith(prefix))
-            for entry in matches:
-                if entry not in suggestions:
-                    suggestions.append(entry)
-                if len(suggestions) == 10:
-                    break
+    total = 0
+    suggestions = []
+    if query:
+        if index:
+            matches = search_communes(query, index)
+            total = len(matches)
+            suggestions = [
+                (commune["name"], commune["department_code"])
+                for commune in matches[:MAX_COMMUNE_SUGGESTIONS]
+            ]
+        elif len(query) >= 2:
+            try:
+                suggestions = fetch_commune_suggestions(query)
+            except requests.exceptions.RequestException as exc:
+                st.warning(f"Suggestions de communes momentanément indisponibles : {exc}")
+        if not suggestions:
+            st.caption("Aucune commune ne correspond.")
+    else:
+        suggestions = list(st.session_state.search_history)
+        if suggestions:
+            st.caption("Recherches récentes")
 
     if suggestions:
-        with st.container(key="commune-suggestions", border=True):
-            for index, suggestion in enumerate(suggestions):
-                suggestion_column, remove_column = st.columns([0.78, 0.22])
+        department_names = {
+            commune["department_code"]: commune["department_name"] for commune in index
+        }
+        with st.container(
+            key="commune-suggestions",
+            border=True,
+            height=300 if len(suggestions) > 6 else "content",
+        ):
+            for position, suggestion in enumerate(suggestions):
+                in_history = suggestion in st.session_state.search_history
+                if in_history:
+                    suggestion_column, remove_column = st.columns([0.82, 0.18])
+                else:
+                    suggestion_column, remove_column = st.container(), None
                 with suggestion_column:
                     st.button(
-                        format_commune_option(suggestion),
-                        key=(
-                            f"commune_suggestion_{suggestion[1]}_"
-                            f"{suggestion[0]}_{index}"
-                        ),
+                        format_commune_option(suggestion, department_names),
+                        key=f"commune_suggestion_{suggestion[1]}_{suggestion[0]}_{position}",
                         on_click=apply_commune_suggestion,
                         args=(suggestion,),
                         use_container_width=True,
                     )
-                with remove_column:
-                    if suggestion in st.session_state.search_history:
+                if in_history:
+                    with remove_column:
                         st.button(
                             "✕",
                             key=(
                                 f"remove_commune_suggestion_{suggestion[1]}_"
-                                f"{suggestion[0]}_{index}"
+                                f"{suggestion[0]}_{position}"
                             ),
                             help="Supprimer cette commune de l'historique",
                             on_click=remove_search_history_entry,
                             args=(suggestion,),
                             use_container_width=True,
                         )
-                    else:
-                        st.empty()
+        if total > len(suggestions):
+            st.caption(f"{total:,} communes correspondent : continuez à taper.".replace(",", " "))
 
     if st.session_state.pop("scan_requested", False):
         st.session_state["scan_requested_for_app"] = True
@@ -1284,6 +1473,25 @@ st.markdown("""
     .haven-hero.compact p { display: none; }
     .haven-hero.compact .haven-brand { margin-bottom: 0.3rem; }
     .haven-hero.compact > svg { min-height: 0; height: 100%; max-height: 130px; }
+    .haven-gallery {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        grid-auto-rows: 240px;
+        gap: 6px;
+        margin-top: 0.6rem;
+    }
+    .haven-gallery figure { position: relative; margin: 0; overflow: hidden; border-radius: 6px; }
+    .haven-gallery figure:first-child { grid-column: span 2; grid-row: span 2; }
+    .haven-gallery.count-1 figure { grid-column: 1 / -1; }
+    .haven-gallery.count-2 figure, .haven-gallery.count-3 figure:not(:first-child) { grid-column: span 2; }
+    .haven-gallery.count-4 figure:last-child { grid-column: span 2; }
+    .haven-gallery img { width: 100%; height: 100%; object-fit: cover; }
+    .haven-gallery figcaption {
+        position: absolute; left: 0; right: 0; bottom: 0;
+        padding: 0.2rem 0.5rem; background: rgba(0, 0, 0, 0.55);
+        font-size: 0.68rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .haven-gallery figcaption a { color: #ffffff; text-decoration: none; }
     .haven-steps {
         display: grid;
         grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1301,6 +1509,7 @@ st.markdown("""
         .haven-hero-text { padding: 1.5rem; }
         .haven-hero > svg { min-height: 0; height: 150px; }
         .haven-hero.compact > svg { display: none; }
+        .haven-gallery { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: 140px; }
     }
     div[data-testid="stButton"] button[data-testid="stBaseButton-secondary"] {
         background: transparent;
@@ -1444,10 +1653,11 @@ def render_header(compact):
         unsafe_allow_html=True,
     )
     if not compact:
+        render_photo_gallery()
         st.markdown(
             '<div class="haven-steps">'
-            '<div><strong>Choisissez une commune</strong><span>Saisissez son nom dans '
-            'le panneau de recherche. Vous pouvez inclure les communes limitrophes.</span></div>'
+            '<div><strong>Choisissez une commune</strong><span>Tapez ses premières lettres '
+            'puis cliquez sur son nom : la recherche démarre aussitôt.</span></div>'
             '<div><strong>Réglez l\'isolement</strong><span>Distance aux routes, rayon '
             'sans voisins et nombre de maisons acceptées dans un même groupe.</span></div>'
             '<div><strong>Explorez la carte</strong><span>Vue satellite, photos aériennes '
@@ -1463,17 +1673,12 @@ def render_header(compact):
 with st.sidebar:
     st.header("Votre recherche")
     commune_search()
-    commune_in = (
-        st.session_state.get("commune_query", "").strip()
-        or st.session_state.selected_commune
-    )
-    if st.session_state.selected_commune and not st.session_state.get("commune_query"):
-        st.caption(f"Commune sélectionnée : {st.session_state.selected_commune}")
-    department_code = st.text_input(
-        "Département (code, facultatif)",
-        placeholder="Ex. 75, 2A, 971",
-        key="department_input",
-    )
+    commune_in = st.session_state.selected_commune
+    if commune_in and not st.session_state.get("commune_query"):
+        department = st.session_state.selected_department
+        st.caption(
+            f"Commune sélectionnée : {commune_in}" + (f" ({department})" if department else "")
+        )
     lancer_scan = st.button(
         "Lancer la recherche",
         use_container_width=True,
@@ -1532,10 +1737,16 @@ render_header(
 # --- TÉLÉCHARGEMENT DES DONNÉES ---
 scan_from_suggestion = st.session_state.pop("scan_requested_for_app", False)
 filter_settings = (dist_route_val, rayon_iso_val, taille_groupe_max)
+# Les boutons viennent d'être traités : on relit la commune retenue.
+commune_in = st.session_state.selected_commune
+department_code = st.session_state.selected_department
 scan_communes = None
 if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
     if not commune_in:
-        st.error("Saisissez d'abord le nom d'une commune.")
+        st.error(
+            st.session_state.get("commune_error")
+            or "Saisissez d'abord le nom d'une commune."
+        )
     else:
         if lancer_scan_voisins:
             neighbor_city_key = (
@@ -1644,26 +1855,17 @@ if scan_communes:
                         )
                         if lancer_scan_voisins:
                             boundary_wgs84 = commune["boundary"]
-                            union_zone = (
-                                gpd.GeoSeries(
-                                    [boundary_wgs84],
-                                    crs=4326,
-                                )
-                                .to_crs(epsg=2154)
-                                .union_all()
-                            )
                         else:
-                            geocoding_query = resolve_commune_query(
+                            _, boundary_wgs84 = fetch_selected_commune(
                                 commune["name"],
                                 commune["department_code"],
+                                status,
                             )
-                            base = ox.geocode_to_gdf(
-                                geocoding_query
-                            ).to_crs(epsg=2154)
-                            union_zone = base.geometry.union_all()
-                            boundary_wgs84 = (
-                                base.to_crs(epsg=4326).geometry.union_all()
-                            )
+                        union_zone = (
+                            gpd.GeoSeries([boundary_wgs84], crs=4326)
+                            .to_crs(epsg=2154)
+                            .union_all()
+                        )
                         commune_zones.append(union_zone)
                         commune_boundaries.append(boundary_wgs84)
                         if commune_center is None:
