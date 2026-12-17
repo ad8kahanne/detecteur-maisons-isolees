@@ -4,9 +4,12 @@ import hashlib
 import json
 import os
 import pickle
+import queue
 import tempfile
+import threading
 import time
 import warnings
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 import folium
@@ -17,15 +20,19 @@ import requests
 import streamlit as st
 from streamlit_folium import st_folium
 import numpy as np
+from folium.plugins import MeasureControl
 from branca.element import MacroElement, Template
 from sklearn.neighbors import NearestNeighbors
 
 # --- CONFIGURATION ---
 warnings.filterwarnings("ignore")
-st.set_page_config(page_title="HAVEN RADAR", layout="wide")
+st.set_page_config(page_title="Haven Radar | Maisons isolées en pleine nature", layout="wide")
 
 IGN_WFS_URL = "https://data.geopf.fr/wfs/ows"
 IGN_WFS_PAGE_SIZE = 1000
+IGN_MAX_PARALLEL_REQUESTS = 6
+IGN_REQUEST_SLOTS = threading.BoundedSemaphore(IGN_MAX_PARALLEL_REQUESTS)
+IGN_THREAD_LOCAL = threading.local()
 GEO_API_COMMUNES_URL = "https://geo.api.gouv.fr/communes"
 MAX_ISOLATION_RADIUS_M = 600
 SEARCH_BORDER_BUFFER_M = 800
@@ -45,6 +52,10 @@ PERSISTENT_ACTIVE_SCAN_PATH = (
 def persistent_scan_path(city_key):
     city_hash = hashlib.sha256(city_key.encode("utf-8")).hexdigest()
     return PERSISTENT_SCAN_CACHE_DIR / f"{city_hash}.pkl"
+
+
+def persistent_results_path(city_key):
+    return persistent_scan_path(city_key).with_suffix(".results.pkl")
 
 
 def load_persistent_scan_cache(city_key):
@@ -74,7 +85,18 @@ def load_persistent_scan_cache(city_key):
     ):
         st.error("Le cache local de cette recherche a un format non reconnu.")
         return None
-    return saved_scan["scan"]
+
+    scan = saved_scan["scan"]
+    results_path = persistent_results_path(city_key)
+    if results_path.exists():
+        try:
+            with results_path.open("rb") as results_file:
+                scan.update(pickle.load(results_file))
+        except Exception as exc:
+            # Sans ce fichier, les résultats sont simplement recalculés.
+            st.warning(f"Derniers résultats illisibles, ils seront recalculés : {exc}")
+            scan.update(filter_settings=None, last_res=None, scan_stats=None)
+    return scan
 
 
 def get_cached_scan(city_key):
@@ -86,24 +108,19 @@ def get_cached_scan(city_key):
     return cached_scan
 
 
-def save_persistent_scan_cache(city_key, scan):
+def write_pickle_atomically(target_path, payload):
     temporary_path = None
-    scan_path = persistent_scan_path(city_key)
     try:
-        scan_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="wb",
             prefix=".scan-cache-",
-            dir=scan_path.parent,
+            dir=target_path.parent,
             delete=False,
         ) as cache_file:
             temporary_path = Path(cache_file.name)
-            pickle.dump(
-                {"version": 1, "scan": scan},
-                cache_file,
-                protocol=pickle.HIGHEST_PROTOCOL,
-            )
-        os.replace(temporary_path, scan_path)
+            pickle.dump(payload, cache_file, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(temporary_path, target_path)
     except (OSError, pickle.PicklingError, TypeError) as exc:
         st.error(f"Impossible d'enregistrer le cache de cette recherche : {exc}")
     finally:
@@ -112,6 +129,26 @@ def save_persistent_scan_cache(city_key, scan):
                 temporary_path.unlink()
             except OSError as exc:
                 st.error(f"Impossible de nettoyer le fichier temporaire : {exc}")
+
+
+def save_persistent_scan_cache(city_key, scan):
+    """Enregistre le scan complet (données IGN comprises)."""
+    # Un ancien fichier de résultats ne doit pas écraser ce nouveau scan.
+    persistent_results_path(city_key).unlink(missing_ok=True)
+    write_pickle_atomically(
+        persistent_scan_path(city_key), {"version": 1, "scan": scan}
+    )
+
+
+def save_persistent_results(city_key, scan):
+    """Après un changement de filtre, évite de réécrire toutes les données IGN."""
+    write_pickle_atomically(
+        persistent_results_path(city_key),
+        {
+            key: scan.get(key)
+            for key in ("filter_settings", "last_res", "scan_stats", "map_center")
+        },
+    )
 
 
 def load_persistent_active_state():
@@ -408,6 +445,103 @@ def fetch_commune_suggestions(query):
     return suggestions
 
 
+def ign_session():
+    """Une connexion HTTP réutilisée par fil d'exécution."""
+    if not hasattr(IGN_THREAD_LOCAL, "session"):
+        IGN_THREAD_LOCAL.session = requests.Session()
+    return IGN_THREAD_LOCAL.session
+
+
+class QueuedStatus:
+    """Streamlit n'accepte l'affichage que depuis le fil principal."""
+
+    def __init__(self, messages):
+        self.messages = messages
+
+    def update(self, label=None, **_):
+        self.messages.put(label)
+
+
+def run_parallel(tasks, status):
+    """Exécute des fonctions f(status) en parallèle et renvoie leurs résultats dans l'ordre."""
+    messages = queue.Queue()
+    queued_status = QueuedStatus(messages)
+    executor = ThreadPoolExecutor(max_workers=IGN_MAX_PARALLEL_REQUESTS)
+    try:
+        futures = [executor.submit(task, queued_status) for task in tasks]
+        pending = set(futures)
+        while pending:
+            done, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+            label = None
+            while not messages.empty():
+                label = messages.get()
+            if label is not None:
+                status.update(label=label)
+            for future in done:
+                future.result()  # remonte immédiatement la première erreur
+        return [future.result() for future in futures]
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def request_ign_page(params, type_name, label, status):
+    for attempt in range(3):
+        try:
+            with IGN_REQUEST_SLOTS:
+                response = ign_session().get(IGN_WFS_URL, params=params, timeout=(10, 60))
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+            if attempt == 2:
+                raise RuntimeError(f"Connexion au service IGN impossible : {exc}") from exc
+            time_to_wait = 2 ** attempt
+            status.update(label=f"{label} : connexion IGN interrompue, nouvel essai dans {time_to_wait} s")
+            time.sleep(time_to_wait)
+            continue
+
+        if response.status_code in {429, 500, 502, 503, 504}:
+            if attempt == 2:
+                response.raise_for_status()
+            time_to_wait = 2 ** attempt
+            status.update(
+                label=f"{label} : service IGN momentanément indisponible, nouvel essai dans {time_to_wait} s"
+            )
+            time.sleep(time_to_wait)
+            continue
+        response.raise_for_status()
+        try:
+            payload = response.json()
+        except requests.exceptions.JSONDecodeError as exc:
+            if attempt == 2:
+                response_body = response.text.strip()[:200]
+                response_detail = response_body or "réponse vide"
+                raise RuntimeError(
+                    f"Réponse invalide du service IGN pour {label} "
+                    f"({type_name}, HTTP {response.status_code}) : "
+                    f"{response_detail}"
+                ) from exc
+            time_to_wait = 2 ** attempt
+            status.update(
+                label=(
+                    f"{label} : réponse IGN invalide, "
+                    f"nouvel essai dans {time_to_wait} s"
+                )
+            )
+            time.sleep(time_to_wait)
+            continue
+        break
+    else:
+        raise RuntimeError(f"Impossible de récupérer la couche IGN {type_name}.")
+
+    page = payload.get("features")
+    if not isinstance(page, list):
+        raise ValueError(f"Réponse WFS invalide pour la couche IGN {type_name}.")
+    matched = payload.get("numberMatched", payload.get("totalFeatures"))
+    try:
+        total_features = int(matched)
+    except (TypeError, ValueError):
+        total_features = None
+    return page, total_features
+
+
 def fetch_ign_layer(
     polygon,
     type_name,
@@ -420,99 +554,72 @@ def fetch_ign_layer(
     if polygon is not None:
         minx, miny, maxx, maxy = polygon.bounds
         bbox = f"{minx},{miny},{maxx},{maxy},EPSG:4326"
-    features = []
-    start_index = 0
-    total_features = None
+    base_params = {
+        "SERVICE": "WFS",
+        "VERSION": "2.0.0",
+        "REQUEST": "GetFeature",
+        "TYPENAMES": type_name,
+        "PROPERTYNAME": property_names,
+        "OUTPUTFORMAT": "application/json",
+        "SRSNAME": "EPSG:4326",
+        "COUNT": IGN_WFS_PAGE_SIZE,
+    }
+    if bbox is not None:
+        base_params["BBOX"] = bbox
+    if extra_params:
+        base_params.update(extra_params)
 
-    while total_features is None or start_index < total_features:
-        params = {
-            "SERVICE": "WFS",
-            "VERSION": "2.0.0",
-            "REQUEST": "GetFeature",
-            "TYPENAMES": type_name,
-            "PROPERTYNAME": property_names,
-            "OUTPUTFORMAT": "application/json",
-            "SRSNAME": "EPSG:4326",
-            "COUNT": IGN_WFS_PAGE_SIZE,
-            "STARTINDEX": start_index,
-        }
-        if bbox is not None:
-            params["BBOX"] = bbox
-        if extra_params:
-            params.update(extra_params)
+    def get_page(start_index, page_status):
+        params = {**base_params, "STARTINDEX": start_index}
+        return request_ign_page(params, type_name, label, page_status)
 
-        for attempt in range(3):
-            try:
-                response = requests.get(IGN_WFS_URL, params=params, timeout=(10, 60))
-            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
-                if attempt == 2:
-                    raise RuntimeError(f"Connexion au service IGN impossible : {exc}") from exc
-                time_to_wait = 2 ** attempt
-                status.update(label=f"{label} : connexion IGN interrompue, nouvel essai dans {time_to_wait} s")
-                time.sleep(time_to_wait)
-                continue
+    features, total_features = get_page(0, status)
+    page_size = len(features)
 
-            if response.status_code in {429, 500, 502, 503, 504}:
-                if attempt == 2:
-                    response.raise_for_status()
-                time_to_wait = 2 ** attempt
-                status.update(
-                    label=f"{label} : service IGN momentanément indisponible, nouvel essai dans {time_to_wait} s"
-                )
-                time.sleep(time_to_wait)
-                continue
-            response.raise_for_status()
-            try:
-                payload = response.json()
-            except requests.exceptions.JSONDecodeError as exc:
-                if attempt == 2:
-                    response_body = response.text.strip()[:200]
-                    response_detail = response_body or "réponse vide"
-                    raise RuntimeError(
-                        f"Réponse invalide du service IGN pour {label} "
-                        f"({type_name}, HTTP {response.status_code}) : "
-                        f"{response_detail}"
-                    ) from exc
-                time_to_wait = 2 ** attempt
-                status.update(
-                    label=(
-                        f"{label} : réponse IGN invalide, "
-                        f"nouvel essai dans {time_to_wait} s"
-                    )
-                )
-                time.sleep(time_to_wait)
-                continue
-            break
-        else:
-            raise RuntimeError(f"Impossible de récupérer la couche IGN {type_name}.")
+    # La première page indique le total : les suivantes partent en parallèle.
+    if total_features is not None and 0 < page_size < total_features:
+        status.update(label=f"{label} : {total_features:,} objets à recevoir")
+        offsets = range(page_size, total_features, page_size)
+        pages = run_parallel(
+            [lambda s, offset=offset: get_page(offset, s) for offset in offsets],
+            status,
+        )
+        for offset, (page, _) in zip(offsets, pages):
+            if len(features) != offset:
+                break  # page incomplète : on reprend séquentiellement ci-dessous
+            features.extend(page)
 
-        page = payload.get("features")
-        if not isinstance(page, list):
-            raise ValueError(f"Réponse WFS invalide pour la couche IGN {type_name}.")
-        matched = payload.get("numberMatched", payload.get("totalFeatures"))
-        try:
-            total_features = int(matched)
-        except (TypeError, ValueError):
-            total_features = None
-
+    last_page_size = page_size
+    while (
+        len(features) < total_features
+        if total_features is not None
+        else last_page_size == IGN_WFS_PAGE_SIZE
+    ):
+        page, total_features = get_page(len(features), status)
         if not page:
-            if total_features is not None and start_index < total_features:
+            if total_features is not None and len(features) < total_features:
                 raise RuntimeError(
                     f"Pagination WFS incomplète pour {type_name} : "
-                    f"{start_index} objets reçus sur {total_features}."
+                    f"{len(features)} objets reçus sur {total_features}."
                 )
             break
-
         features.extend(page)
-        start_index += len(page)
-        total_label = f"{total_features:,}" if total_features is not None else "?"
-        status.update(label=f"{label} : {start_index:,} / {total_label} objets reçus")
-        if total_features is None and len(page) < IGN_WFS_PAGE_SIZE:
-            break
+        last_page_size = len(page)
+        status.update(label=f"{label} : {len(features):,} objets reçus")
 
     if not features:
         return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
     return gpd.GeoDataFrame.from_features(features, crs="EPSG:4326")
+
+
+def drop_duplicate_features(layer):
+    """Les emprises de communes voisines se recouvrent : un objet, une seule fois."""
+    if layer.empty:
+        return layer
+    keys = pd.DataFrame({"wkb": layer.geometry.to_wkb()}, index=layer.index)
+    if "nature" in layer.columns:
+        keys["nature"] = layer["nature"]
+    return layer.loc[~keys.duplicated()].reset_index(drop=True)
 
 
 def exclude_small_paths(routes):
@@ -522,7 +629,8 @@ def exclude_small_paths(routes):
     return routes.loc[~small_paths].copy(), int(small_paths.sum())
 
 
-def filter_scan_data(bat_raw, routes_raw, union_zone, dist_route_val, rayon_iso_val, taille_groupe_max):
+def prepare_footprints(bat_raw, routes_raw):
+    """Partie lourde du filtrage, indépendante des curseurs."""
     scan_stats = {
         "Objets bâtiment reçus de l'IGN": len(bat_raw),
         "Objets voie reçus de l'IGN": len(routes_raw),
@@ -530,8 +638,7 @@ def filter_scan_data(bat_raw, routes_raw, union_zone, dist_route_val, rayon_iso_
 
     if bat_raw.empty or routes_raw.empty:
         scan_stats["Bâtiments polygonaux exploitables"] = 0
-        scan_stats["Havens après filtre d'isolement"] = 0
-        return gpd.GeoDataFrame(), scan_stats
+        return None, scan_stats
 
     bat = bat_raw[bat_raw.geometry.type.isin(["Polygon", "MultiPolygon"])].copy()
     routes = routes_raw[
@@ -542,8 +649,7 @@ def filter_scan_data(bat_raw, routes_raw, union_zone, dist_route_val, rayon_iso_
     scan_stats["Bâtiments polygonaux exploitables"] = len(bat)
 
     if bat.empty or routes.empty:
-        scan_stats["Havens après filtre d'isolement"] = 0
-        return gpd.GeoDataFrame(), scan_stats
+        return None, scan_stats
 
     bat = bat.to_crs(epsg=2154)
     routes = routes.to_crs(epsg=2154)
@@ -554,8 +660,7 @@ def filter_scan_data(bat_raw, routes_raw, union_zone, dist_route_val, rayon_iso_
         & bat.geometry.is_valid
     ].copy()
     if bat.empty:
-        scan_stats["Havens après filtre d'isolement"] = 0
-        return gpd.GeoDataFrame(), scan_stats
+        return None, scan_stats
 
     # Les empreintes qui se touchent (maison et garage attenant, par exemple)
     # forment une seule unité pour le calcul du nombre de voisins.
@@ -572,6 +677,16 @@ def filter_scan_data(bat_raw, routes_raw, union_zone, dist_route_val, rayon_iso_
     centroids_gdf = gpd.GeoDataFrame(geometry=bat.geometry.centroid, crs=bat.crs)
     nearest = gpd.sjoin_nearest(centroids_gdf, routes, how="left", distance_col="d_route")
     bat["d_route"] = nearest.groupby(nearest.index)["d_route"].min()
+
+    return bat, scan_stats
+
+
+def filter_scan_data(prepared, union_zone, dist_route_val, rayon_iso_val, taille_groupe_max):
+    bat, base_stats = prepared
+    scan_stats = dict(base_stats)
+    if bat is None:
+        scan_stats["Havens après filtre d'isolement"] = 0
+        return gpd.GeoDataFrame(), scan_stats
 
     search_zone = union_zone.buffer(SEARCH_BORDER_BUFFER_M)
     in_search_zone = bat.geometry.intersects(search_zone)
@@ -595,22 +710,64 @@ def filter_scan_data(bat_raw, routes_raw, union_zone, dist_route_val, rayon_iso_
     nn.fit(coords_toutes)
 
     candidate_positions = np.flatnonzero((in_search_zone & far_from_route).to_numpy())
+    candidate_position_set = set(candidate_positions.tolist())
+    neighbors_by_position = {}
+
+    # Une seule requête groupée pour tous les candidats (bien plus rapide qu'une par une).
+    for position, neighbors in zip(
+        candidate_positions.tolist(),
+        nn.radius_neighbors(coords_toutes[candidate_positions], return_distance=False),
+    ):
+        neighbors_by_position[position] = {
+            int(neighbor) for neighbor in neighbors if int(neighbor) != position
+        }
+
+    def get_neighbors(position):
+        if position not in neighbors_by_position:
+            neighbors = nn.radius_neighbors(
+                coords_toutes[position:position + 1],
+                return_distance=False,
+            )[0]
+            neighbors_by_position[position] = {
+                int(neighbor)
+                for neighbor in neighbors
+                if int(neighbor) != position
+            }
+        return neighbors_by_position[position]
+
+    def isolated_candidate_pair(position):
+        neighbors = get_neighbors(position)
+        if len(neighbors) != 1:
+            return None
+        partner = next(iter(neighbors))
+        if partner not in candidate_position_set:
+            return None
+        if get_neighbors(partner) != {position}:
+            return None
+        return partner
+
     group_sizes = {}
+    isolated_pair_positions = set()
     isolated_enough = []
     candidate_group_sizes = []
     for candidate_position in candidate_positions:
         candidate_position = int(candidate_position)
         if candidate_position not in group_sizes:
+            # Deux candidats seuls dans leur voisinage ne se pénalisent pas mutuellement.
+            partner = isolated_candidate_pair(candidate_position)
+            if partner is not None:
+                group_sizes[candidate_position] = 1
+                group_sizes[partner] = 1
+                isolated_pair_positions.update((candidate_position, partner))
+                candidate_group_sizes.append(1)
+                isolated_enough.append(True)
+                continue
+
             members = {candidate_position}
             frontier = [candidate_position]
             while frontier and len(members) <= taille_groupe_max:
                 current_position = frontier.pop()
-                neighbors = nn.radius_neighbors(
-                    coords_toutes[current_position:current_position + 1],
-                    return_distance=False,
-                )[0]
-                for neighbor in neighbors:
-                    neighbor = int(neighbor)
+                for neighbor in get_neighbors(current_position):
                     if neighbor in members:
                         continue
                     members.add(neighbor)
@@ -623,7 +780,10 @@ def filter_scan_data(bat_raw, routes_raw, union_zone, dist_route_val, rayon_iso_
                 group_sizes[member] = group_size
 
         candidate_group_sizes.append(group_sizes[candidate_position])
-        isolated_enough.append(group_sizes[candidate_position] <= taille_groupe_max)
+        isolated_enough.append(
+            candidate_position in isolated_pair_positions
+            or group_sizes[candidate_position] <= taille_groupe_max
+        )
 
     candidates["taille_hameau"] = np.asarray(candidate_group_sizes, dtype=int)
     isolated_enough = np.asarray(isolated_enough, dtype=bool)
@@ -741,7 +901,7 @@ if not st.session_state.get("persistent_scan_state_loaded", False):
             else:
                 st.warning(
                     "La dernière recherche est mémorisée, mais ses données locales "
-                    "ne sont plus disponibles. Relancez le scan pour cette commune."
+                    "ne sont plus disponibles. Relancez la recherche pour cette commune."
                 )
     st.session_state.persistent_scan_state_loaded = True
 
@@ -857,19 +1017,199 @@ def commune_search():
         st.rerun(scope="app")
 
 
+def build_haven_base_map(commune_boundary, commune_center):
+    map_widget = folium.Map(
+        location=commune_center,
+        zoom_start=13,
+        max_zoom=MAX_MAP_ZOOM,
+        tiles=None,
+    )
+    folium.TileLayer(
+        tiles="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
+        attr="Google",
+        name="Satellite",
+        max_zoom=MAX_MAP_ZOOM,
+        max_native_zoom=MAX_MAP_ZOOM,
+        overlay=False,
+        show=False,
+    ).add_to(map_widget)
+    folium.TileLayer(
+        tiles=(
+            "https://data.geopf.fr/wmts?SERVICE=WMTS&VERSION=1.0.0&REQUEST=GetTile"
+            "&LAYER=GEOGRAPHICALGRIDSYSTEMS.PLANIGNV2&STYLE=normal&FORMAT=image/png"
+            "&TILEMATRIXSET=PM_0_19&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}"
+        ),
+        attr="© IGN",
+        name="Carte Standard (IGN)",
+        max_zoom=MAX_MAP_ZOOM,
+        max_native_zoom=19,
+        overlay=False,
+        show=True,
+    ).add_to(map_widget)
+    folium.TileLayer(
+        tiles=(
+            "https://data.geopf.fr/wmts?SERVICE=WMTS&VERSION=1.0.0&REQUEST=GetTile"
+            "&LAYER=ORTHOIMAGERY.ORTHOPHOTOS.1950-1965"
+            "&STYLE=BDORTHOHISTORIQUE&FORMAT=image/png"
+            "&TILEMATRIXSET=PM_0_18&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}"
+        ),
+        attr="© IGN - Photographies aériennes historiques",
+        name="Photos aériennes IGN (1950-1965)",
+        max_zoom=MAX_MAP_ZOOM,
+        max_native_zoom=18,
+        overlay=False,
+        show=False,
+    ).add_to(map_widget)
+    if commune_boundary is not None:
+        folium.GeoJson(
+            commune_boundary,
+            name="Contour de la commune",
+            style_function=lambda _: {
+                "color": "#d32f2f",
+                "weight": 3,
+                "fillColor": "#d32f2f",
+                "fillOpacity": 0.08,
+            },
+        ).add_to(map_widget)
+    MeasureControl(
+        position="topleft",
+        primary_length_unit="meters",
+        secondary_length_unit="kilometers",
+    ).add_to(map_widget)
+    folium.LayerControl(position="topright", collapsed=False).add_to(map_widget)
+
+    haven_marker_style = MacroElement()
+    haven_marker_style._template = Template(
+        """
+        {% macro script(this, kwargs) %}
+        (function() {
+            const markerStyle = document.createElement("style");
+            markerStyle.textContent =
+                "@keyframes haven-highlight-pulse {"
+                + "0%, 100% { transform: scale(1); }"
+                + "50% { transform: scale(1.16); }"
+                + "}"
+                + ".haven-highlight-marker {"
+                + "animation: haven-highlight-pulse 1.4s ease-in-out infinite;"
+                + "transform-origin: center;"
+                + "}"
+                + "@media (prefers-reduced-motion: reduce) {"
+                + ".haven-highlight-marker { animation: none !important; }"
+                + "}";
+            document.head.appendChild(markerStyle);
+        })();
+        {% endmacro %}
+        """
+    )
+    map_widget.add_child(haven_marker_style)
+    return map_widget
+
+
 @st.fragment
-def display_haven_map(map_widget):
+def display_haven_map(res, commune_boundary, commune_center, city_key):
+    hidden_haven_ids = st.session_state.hidden_havens.get(city_key, set())
+    highlighted_haven_ids = st.session_state.highlighted_havens.get(city_key, set())
+    visible_res = res.loc[~res.index.isin(hidden_haven_ids)]
+
+    if not res.empty:
+        st.success(
+            f"{len(res)} lieux isolés (Havens) détectés, "
+            f"dont {len(visible_res)} visibles sur la carte."
+        )
+    if res.empty:
+        st.warning("Aucun Haven avec ces critères sur cette commune. Essayez le profil « Moins isolé ».")
+    st.caption("Cliquez sur un point de la carte pour obtenir l'itinéraire, le mettre en surbrillance ou le masquer.")
+    if hidden_haven_ids and st.button(
+        "Réafficher tous les Havens",
+        key="show-hidden-havens",
+    ):
+        st.session_state.hidden_havens[city_key] = set()
+        persist_hidden_havens()
+
+    map_base_key = (city_key, tuple(commune_center), id(commune_boundary))
+    if st.session_state.get("haven_map_base_key") != map_base_key:
+        st.session_state.haven_map_base = build_haven_base_map(
+            commune_boundary,
+            st.session_state.map_center or commune_center,
+        )
+        st.session_state.haven_map_base_key = map_base_key
+    map_widget = copy.deepcopy(st.session_state.haven_map_base)
+
+    result_layer = folium.FeatureGroup(name="Havens détectés")
+    city_key_html = html.escape(city_key, quote=True)
+    haven_action_onclick = (
+        "event.preventDefault();event.stopPropagation();"
+        "const actionName=this.dataset.havenAction.toUpperCase();"
+        "const actionId=\"__\"+actionName+\"_HAVEN__:\""
+        "+this.dataset.cityKey+\":\"+this.dataset.havenId+\":\"+Date.now();"
+        "window.parent.postMessage({isStreamlitMessage:true,"
+        "type:\"streamlit:setComponentValue\","
+        "value:{last_geocoder_result:actionId},"
+        "dataType:\"json\"},\"*\");return false;"
+    )
+    reopen_haven_popup = st.session_state.reopen_haven_popup
+    for i, (idx, row) in enumerate(visible_res.iterrows()):
+        lat, lon = row.geometry.centroid.y, row.geometry.centroid.x
+        is_highlighted = idx in highlighted_haven_ids
+        highlight_action = "unhighlight" if is_highlighted else "highlight"
+        highlight_label = (
+            "Retirer la surbrillance"
+            if is_highlighted
+            else "Mettre en surbrillance"
+        )
+        pop_html = f"""<div style='font-family:Arial; width:170px;'><b>HAVEN #{i+1}</b><br><small>{int(row['taille_hameau'])} bât.</small><hr>
+        <a href='https://www.google.com/maps/search/?api=1&query={lat},{lon}' target='_blank'>Ouvrir dans Google Maps</a><br>
+        <a href='https://waze.com/ul?ll={lat},{lon}&navigate=yes' target='_blank'>Itinéraire Waze</a><br>
+        <button type="button" onclick='{haven_action_onclick}' data-haven-action="{highlight_action}" data-haven-id="{idx}" data-city-key="{city_key_html}" style="margin-top:8px;padding:6px 10px;background:#facc15;color:#111827;border:0;border-radius:6px;cursor:pointer;font-weight:bold;width:100%;">{highlight_label}</button><br>
+        <button type="button" onclick='{haven_action_onclick}' data-haven-action="hide" data-haven-id="{idx}" data-city-key="{city_key_html}" style="margin-top:6px;padding:6px 10px;background:#15803d;color:white;border:0;border-radius:6px;cursor:pointer;font-weight:bold;width:100%;">Masquer ce Haven</button></div>"""
+
+        if is_highlighted:
+            icon_html = (
+                f'<div class="haven-highlight-marker" style="background:#ffeb3b;'
+                f'border:4px solid #e11d48;border-radius:50%;width:34px;height:34px;'
+                f'color:#111827;font-weight:900;font-size:14px;display:flex;'
+                f'justify-content:center;align-items:center;'
+                f'box-shadow:0 0 0 5px rgba(225,29,72,.72),'
+                f'0 0 24px 10px rgba(255,235,59,.95);">{i+1}</div>'
+            )
+            marker_size = (42, 42)
+            marker_anchor = (21, 21)
+        else:
+            icon_html = (
+                f'<div style="background-color:red;border:2px solid white;'
+                f'border-radius:50%;width:22px;height:22px;color:white;'
+                f'font-weight:bold;font-size:10px;display:flex;'
+                f'justify-content:center;align-items:center;">{i+1}</div>'
+            )
+            marker_size = (26, 26)
+            marker_anchor = (13, 13)
+        folium.Marker(
+            [lat, lon],
+            popup=folium.Popup(
+                pop_html,
+                max_width=200,
+                show=str(idx) == reopen_haven_popup,
+            ),
+            icon=folium.DivIcon(
+                html=icon_html,
+                icon_size=marker_size,
+                icon_anchor=marker_anchor,
+            ),
+            zIndexOffset=1000 if is_highlighted else 0,
+        ).add_to(result_layer)
+
+    st.session_state.reopen_haven_popup = None
+
     map_data = st_folium(
-        copy.deepcopy(map_widget),
+        map_widget,
         width="100%",
         height=700,
         key="main_map",
-        returned_objects=["last_object_clicked_popup"],
-        center=tuple(st.session_state.map_center),
-        zoom=st.session_state.zoom_level,
+        returned_objects=["last_geocoder_result"],
+        feature_group_to_add=result_layer,
     )
-    map_action = map_data.get("last_object_clicked_popup") if map_data else None
-    hide_action_prefix = f"__HIDE_HAVEN__:{st.session_state.last_city}:"
+    map_action = map_data.get("last_geocoder_result") if map_data else None
+    hide_action_prefix = f"__HIDE_HAVEN__:{city_key}:"
     if (
         isinstance(map_action, str)
         and map_action.startswith(hide_action_prefix)
@@ -879,18 +1219,15 @@ def display_haven_map(map_widget):
         if hidden_id_text.isdecimal():
             hidden_id = int(hidden_id_text)
             st.session_state.last_hide_action = map_action
-            city_hidden_ids = st.session_state.hidden_havens.setdefault(
-                st.session_state.last_city,
-                set(),
-            )
+            city_hidden_ids = st.session_state.hidden_havens.setdefault(city_key, set())
             if hidden_id not in city_hidden_ids:
                 city_hidden_ids.add(hidden_id)
                 persist_hidden_havens()
-                st.rerun(scope="app")
+                st.rerun(scope="fragment")
 
     for action_prefix, should_highlight in (
-        (f"__HIGHLIGHT_HAVEN__:{st.session_state.last_city}:", True),
-        (f"__UNHIGHLIGHT_HAVEN__:{st.session_state.last_city}:", False),
+        (f"__HIGHLIGHT_HAVEN__:{city_key}:", True),
+        (f"__UNHIGHLIGHT_HAVEN__:{city_key}:", False),
     ):
         if (
             isinstance(map_action, str)
@@ -902,22 +1239,79 @@ def display_haven_map(map_widget):
                 haven_id = int(haven_id_text)
                 st.session_state.last_highlight_action = map_action
                 city_highlighted_ids = st.session_state.highlighted_havens.setdefault(
-                    st.session_state.last_city,
+                    city_key,
                     set(),
                 )
                 if should_highlight and haven_id not in city_highlighted_ids:
                     city_highlighted_ids.add(haven_id)
                     st.session_state.reopen_haven_popup = str(haven_id)
-                    st.rerun(scope="app")
+                    st.rerun(scope="fragment")
                 if not should_highlight and haven_id in city_highlighted_ids:
                     city_highlighted_ids.remove(haven_id)
                     st.session_state.reopen_haven_popup = str(haven_id)
-                    st.rerun(scope="app")
+                    st.rerun(scope="fragment")
 
 # --- STYLE CSS ---
 st.markdown("""
     <style>
-    div.stButton > button:first-child { background-color: #d32f2f; color: white; border-radius: 5px; font-weight: bold; }
+    @import url("https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap");
+    .block-container { padding-top: 3.5rem; max-width: 1280px; }
+    .haven-hero {
+        display: grid;
+        grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+        align-items: stretch;
+        background: #064e3b;
+        border-bottom: 4px solid #d32f2f;
+        border-radius: 8px;
+        overflow: hidden;
+        margin-bottom: 0.5rem;
+    }
+    .haven-hero-text { padding: 2.4rem 2.4rem 2.2rem; color: #ffffff; }
+    .haven-hero .haven-brand { font-size: 0.95rem; font-weight: 700; color: #bbf7d0; margin: 0 0 0.9rem; }
+    .haven-hero .haven-title {
+        font-family: "Source Serif 4", Georgia, serif;
+        font-size: clamp(1.7rem, 2.7vw, 2.5rem);
+        font-weight: 600;
+        line-height: 1.15;
+        color: #ffffff;
+        padding: 0;
+        margin: 0 0 1rem;
+    }
+    .haven-hero p { font-size: 1.02rem; line-height: 1.55; color: #e7f5ee; max-width: 36rem; margin: 0; }
+    .haven-hero > svg { display: block; width: 100%; height: 100%; min-height: 210px; }
+    .haven-hero.compact .haven-hero-text { padding: 1.1rem 1.6rem; }
+    .haven-hero.compact .haven-title { font-size: 1.4rem; margin: 0; }
+    .haven-hero.compact p { display: none; }
+    .haven-hero.compact .haven-brand { margin-bottom: 0.3rem; }
+    .haven-hero.compact > svg { min-height: 0; height: 100%; max-height: 130px; }
+    .haven-steps {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 1.8rem;
+        margin: 1.4rem 0 0.8rem;
+        counter-reset: step;
+    }
+    .haven-steps div { border-top: 2px solid #15803d; padding-top: 0.8rem; counter-increment: step; }
+    .haven-steps strong { display: block; margin-bottom: 0.25rem; }
+    .haven-steps strong::before { content: counter(step) ". "; color: #d32f2f; }
+    .haven-steps span { opacity: 0.8; font-size: 0.94rem; line-height: 1.5; }
+    .haven-note { font-size: 0.85rem; opacity: 0.7; margin-top: 0.6rem; }
+    @media (max-width: 760px) {
+        .haven-hero, .haven-steps { grid-template-columns: minmax(0, 1fr); }
+        .haven-hero-text { padding: 1.5rem; }
+        .haven-hero > svg { min-height: 0; height: 150px; }
+        .haven-hero.compact > svg { display: none; }
+    }
+    div[data-testid="stButton"] button[data-testid="stBaseButton-secondary"] {
+        background: transparent;
+        color: #d32f2f;
+        border: 1.5px solid #d32f2f;
+        border-radius: 6px;
+        font-weight: 600;
+    }
+    div[data-testid="stButton"] button[data-testid="stBaseButton-secondary"]:hover {
+        background: rgba(211, 47, 47, 0.08);
+    }
     .stProgress > div > div > div > div { background-color: #d32f2f; }
     div[data-testid="stTextInput"] input:focus::placeholder { color: transparent; }
     div.st-key-commune-suggestions {
@@ -949,8 +1343,8 @@ st.markdown("""
         align-items: center;
         justify-content: center;
         background: transparent !important;
-        color: #fca5a5 !important;
-        border: 0;
+        color: #d32f2f !important;
+        border: 0 !important;
         border-radius: 0.3rem;
         box-shadow: none !important;
         overflow: visible;
@@ -960,7 +1354,7 @@ st.markdown("""
     div[class*="st-key-remove_commune_suggestion_"] div[data-testid="stButton"] > button span {
         overflow: visible;
         margin: 0;
-        color: #fca5a5 !important;
+        color: #d32f2f !important;
         font-family: Arial, sans-serif;
         font-size: 1.4rem !important;
         font-weight: 700 !important;
@@ -974,127 +1368,125 @@ st.markdown("""
     div[class*="st-key-remove_commune_suggestion_"] div[data-testid="stButton"] > button:hover span {
         color: #fecaca !important;
     }
-    .st-key-search-profile-very-isolated button,
-    .st-key-search-profile-medium button,
-    .st-key-search-profile-less-isolated button {
-        min-height: 2.6rem;
-        padding: 0.4rem 0.65rem;
+    div[class*="st-key-search-profile-"] div[data-testid="stButton"] button[data-testid="stBaseButton-secondary"] {
+        min-height: 2.5rem;
         height: auto;
-        white-space: normal !important;
-        text-overflow: clip;
-        border: 2px solid #bbf7d0;
-        border-radius: 10px;
-        background: linear-gradient(115deg, #15803d, #065f46) !important;
-        color: #ffffff !important;
-        box-shadow: 0 3px 0 #064e3b, 0 5px 14px rgba(5, 150, 105, 0.38);
-        transition: transform 150ms ease, box-shadow 150ms ease, background 150ms ease;
+        white-space: normal;
+        border: 1px solid #15803d;
+        border-radius: 6px;
+        background: #065f46;
+        color: #ffffff;
     }
-    .st-key-search-profile-very-isolated button p,
-    .st-key-search-profile-medium button p,
-    .st-key-search-profile-less-isolated button p {
-        color: #ffffff !important;
-        font-size: 1rem;
-        font-weight: 800;
-        line-height: 1.15;
-        margin: 0;
-        overflow: visible;
-        overflow-wrap: anywhere;
-        text-overflow: clip;
-        white-space: normal !important;
+    div[class*="st-key-search-profile-"] div[data-testid="stButton"] button[data-testid="stBaseButton-secondary"]:hover {
+        background: #15803d;
     }
-    .st-key-search-profile-very-isolated button:hover,
-    .st-key-search-profile-medium button:hover,
-    .st-key-search-profile-less-isolated button:hover {
-        background: linear-gradient(115deg, #16a34a, #047857) !important;
-        transform: translateY(-2px) scale(1.025);
-        box-shadow: 0 4px 0 #064e3b, 0 8px 20px rgba(5, 150, 105, 0.5);
-    }
-    .st-key-search-profile-very-isolated button:active,
-    .st-key-search-profile-medium button:active,
-    .st-key-search-profile-less-isolated button:active {
-        transform: translateY(2px) scale(0.99);
-        box-shadow: 0 1px 0 #064e3b, 0 3px 9px rgba(5, 150, 105, 0.35);
-    }
-    .st-key-search-profile-very-isolated button:focus-visible,
-    .st-key-search-profile-medium button:focus-visible,
-    .st-key-search-profile-less-isolated button:focus-visible {
-        outline: 3px solid #86efac;
-        outline-offset: 2px;
-    }
+    div[class*="st-key-search-profile-"] button p { color: #ffffff !important; font-weight: 600; }
+    div[class*="st-key-search-profile-"] button:focus-visible { outline: 3px solid #86efac; outline-offset: 2px; }
     div[data-testid="stButton"] button[data-testid="stBaseButton-primary"] {
-        min-height: 3.5rem;
+        min-height: 3rem;
         border: 0;
-        border-radius: 12px;
-        background: linear-gradient(135deg, #f44336, #b71c1c);
+        border-radius: 6px;
+        background: #d32f2f;
         color: white;
-        box-shadow: 0 6px 16px rgba(183, 28, 28, 0.35);
-        transition: transform 150ms ease, box-shadow 150ms ease, filter 150ms ease;
     }
-    div[data-testid="stButton"] button[data-testid="stBaseButton-primary"] p {
-        font-size: 1.15rem;
-        font-weight: 800;
-    }
-    div[data-testid="stButton"] button[data-testid="stBaseButton-primary"]:hover {
-        transform: translateY(-2px) scale(1.02);
-        filter: brightness(1.08);
-        box-shadow: 0 9px 22px rgba(183, 28, 28, 0.45);
-    }
-    div[data-testid="stButton"] button[data-testid="stBaseButton-primary"]:active {
-        transform: translateY(0) scale(0.99);
-    }
+    div[data-testid="stButton"] button[data-testid="stBaseButton-primary"] p { font-size: 1.05rem; font-weight: 700; }
+    div[data-testid="stButton"] button[data-testid="stBaseButton-primary"]:hover { background: #b71c1c; }
     div[data-testid="stButton"] button[data-testid="stBaseButton-primary"]:focus-visible {
         outline: 3px solid #ff8a80;
         outline-offset: 3px;
     }
-    @media (prefers-reduced-motion: reduce) {
-        .st-key-search-profile-very-isolated button,
-        .st-key-search-profile-medium button,
-        .st-key-search-profile-less-isolated button {
-            transition: none;
-        }
-        .st-key-search-profile-very-isolated button:hover,
-        .st-key-search-profile-medium button:hover,
-        .st-key-search-profile-less-isolated button:hover,
-        .st-key-search-profile-very-isolated button:active,
-        .st-key-search-profile-medium button:active,
-        .st-key-search-profile-less-isolated button:active {
-            transform: none;
-        }
-        div[data-testid="stButton"] button[data-testid="stBaseButton-primary"] {
-            transition: none;
-        }
-    }
     </style>
 """, unsafe_allow_html=True)
 
-st.title("🏡 Haven Radar")
-st.caption("Trouve la pépite.")
+HERO_ILLUSTRATION = (
+    '<svg viewBox="0 0 480 300" preserveAspectRatio="xMidYMid slice" role="img" '
+    'aria-label="Une maison seule au milieu des collines et des forêts">'
+    '<rect width="480" height="300" fill="#d8ece2"/>'
+    '<path d="M0 130 L70 82 L130 118 L215 62 L300 122 L385 78 L480 128 V300 H0Z" fill="#8fbfa8"/>'
+    '<path d="M0 165 C90 122 170 140 250 168 C330 195 400 130 480 150 V300 H0Z" fill="#3f8f6c"/>'
+    '<path d="M0 228 C110 172 190 188 270 205 C360 224 420 205 480 190 V300 H0Z" fill="#15803d"/>'
+    '<g fill="#064e3b">'
+    + "".join(
+        f'<path d="M{x} {y - h} L{x + h * 0.32:.0f} {y} H{x - h * 0.32:.0f}Z"/>'
+        for x, y, h in (
+            (30, 244, 52), (55, 252, 40), (80, 240, 60), (108, 250, 36),
+            (382, 232, 46), (408, 240, 64), (436, 230, 48), (462, 244, 56),
+            (140, 172, 26), (158, 176, 20), (370, 166, 24), (392, 160, 30),
+        )
+    )
+    + '</g>'
+    '<ellipse cx="248" cy="212" rx="98" ry="36" fill="none" stroke="#facc15" '
+    'stroke-width="2.5" stroke-dasharray="7 7"/>'
+    '<rect x="222" y="184" width="52" height="34" fill="#ffffff"/>'
+    '<path d="M214 186 L248 160 L282 186Z" fill="#d32f2f"/>'
+    '<rect x="242" y="198" width="12" height="20" fill="#064e3b"/>'
+    '<rect x="228" y="192" width="9" height="9" fill="#facc15"/>'
+    '<rect x="259" y="192" width="9" height="9" fill="#facc15"/>'
+    '</svg>'
+)
+
+
+def render_header(compact):
+    illustration = HERO_ILLUSTRATION
+    if compact:
+        # Cadrage resserré sur la maison pour la version basse de la bannière.
+        illustration = illustration.replace("0 0 480 300", "0 130 480 120")
+    st.markdown(
+        f'<div class="haven-hero{" compact" if compact else ""}">'
+        '<div class="haven-hero-text">'
+        '<div class="haven-brand">Haven Radar</div>'
+        '<div class="haven-title" role="heading" aria-level="1">'
+        'Découvrez des maisons isolées, loin des voisins et proches de la nature</div>'
+        '<p>Choisissez une commune : la carte repère les habitations à l\'écart '
+        'des routes et des autres maisons, pour celles et ceux qui cherchent un lieu '
+        'de vie au calme, dans un environnement préservé.</p>'
+        f'</div>{illustration}</div>',
+        unsafe_allow_html=True,
+    )
+    if not compact:
+        st.markdown(
+            '<div class="haven-steps">'
+            '<div><strong>Choisissez une commune</strong><span>Saisissez son nom dans '
+            'le panneau de recherche. Vous pouvez inclure les communes limitrophes.</span></div>'
+            '<div><strong>Réglez l\'isolement</strong><span>Distance aux routes, rayon '
+            'sans voisins et nombre de maisons acceptées dans un même groupe.</span></div>'
+            '<div><strong>Explorez la carte</strong><span>Vue satellite, photos aériennes '
+            'anciennes, itinéraire avec Google Maps ou Waze, export CSV.</span></div>'
+            '</div>'
+            '<div class="haven-note">Les lieux repérés sont calculés à partir des données '
+            'IGN. Ce ne sont pas des annonces : leur disponibilité à la vente et leur '
+            'environnement restent à vérifier.</div>',
+            unsafe_allow_html=True,
+        )
 
 # --- BARRE LATÉRALE ---
 with st.sidebar:
-    st.header("Paramètres du Scan")
-    lancer_scan = st.button(
-        "🚀 Lancer le scan",
-        use_container_width=True,
-        type="primary",
-        on_click=record_search_history,
-    )
+    st.header("Votre recherche")
     commune_search()
     commune_in = (
         st.session_state.get("commune_query", "").strip()
         or st.session_state.selected_commune
     )
+    if st.session_state.selected_commune and not st.session_state.get("commune_query"):
+        st.caption(f"Commune sélectionnée : {st.session_state.selected_commune}")
     department_code = st.text_input(
-        "Département (code, facultatif) :",
+        "Département (code, facultatif)",
         placeholder="Ex. 75, 2A, 971",
         key="department_input",
     )
+    lancer_scan = st.button(
+        "Lancer la recherche",
+        use_container_width=True,
+        type="primary",
+        on_click=record_search_history,
+    )
     lancer_scan_voisins = st.button(
-        "🚀 Scanner les communes limitrophes",
-        help="Inclut la commune sélectionnée et toutes les communes qui la touchent.",
+        "Inclure les communes limitrophes",
+        help="Recherche dans la commune sélectionnée et dans toutes celles qui la touchent.",
         use_container_width=True,
         on_click=record_search_history,
     )
+    st.subheader("Niveau d'isolement")
     with st.container(key="search-profiles"):
         for profile_key, profile_name, distance_from_route, isolation_radius in SEARCH_PROFILES:
             st.button(
@@ -1110,32 +1502,40 @@ with st.sidebar:
                 type="secondary",
             )
     dist_route_val = st.slider(
-        "Distance Route (m) :",
+        "Distance aux routes (m)",
         0,
         300,
         key="dist_route_val",
     )
     rayon_iso_val = st.slider(
-        "Rayon Isolement (m) :",
+        "Rayon sans voisins (m)",
         0,
         MAX_ISOLATION_RADIUS_M,
         key="rayon_iso_val",
     )
     taille_groupe_max = st.number_input(
-        "Maisons max par groupe isolé :",
+        "Maisons au maximum par groupe isolé",
         1,
         13,
         key="taille_groupe_max",
     )
-    st.caption("Yolo.")
-    
+
+render_header(
+    compact=bool(
+        lancer_scan
+        or lancer_scan_voisins
+        or st.session_state.get("scan_requested_for_app")
+        or st.session_state.last_res is not None
+    )
+)
+
 # --- TÉLÉCHARGEMENT DES DONNÉES ---
 scan_from_suggestion = st.session_state.pop("scan_requested_for_app", False)
 filter_settings = (dist_route_val, rayon_iso_val, taille_groupe_max)
 scan_communes = None
 if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
     if not commune_in:
-        st.error("⚠️ Entrez une commune.")
+        st.error("Saisissez d'abord le nom d'une commune.")
     else:
         if lancer_scan_voisins:
             neighbor_city_key = (
@@ -1167,7 +1567,7 @@ if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
                     ValueError,
                 ) as exc:
                     st.error(
-                        "❌ Impossible de trouver les communes limitrophes : "
+                        "Impossible de trouver les communes limitrophes : "
                         f"{exc}"
                     )
                     scan_communes = []
@@ -1226,9 +1626,8 @@ if scan_communes:
             st.session_state.map_center = None
 
             try:
-                with st.status("Exécution du Scan...", expanded=True) as status:
-                    bat_layers = []
-                    route_layers = []
+                with st.status("Recherche en cours...", expanded=True) as status:
+                    download_tasks = []
                     commune_zones = []
                     commune_boundaries = []
                     commune_center = None
@@ -1283,27 +1682,22 @@ if scan_communes:
                             .iloc[0]
                         )
 
-                        st.write(
-                            f"Téléchargement des données IGN pour "
-                            f"{commune['name']}..."
-                        )
-                        bat_layers.append(
-                            fetch_ign_layer(
-                                bbox_wgs84,
-                                "BDTOPO_V3:batiment",
-                                f"Bâtiments ({commune['name']})",
-                                status,
+                        for type_name, layer_label, fields in (
+                            ("BDTOPO_V3:batiment", "Bâtiments", "geometrie"),
+                            ("BDTOPO_V3:troncon_de_route", "Voies", "geometrie,nature"),
+                        ):
+                            download_tasks.append(
+                                lambda task_status, bbox=bbox_wgs84, kind=type_name,
+                                name=f"{layer_label} ({commune['name']})", fields=fields:
+                                fetch_ign_layer(
+                                    bbox, kind, name, task_status, property_names=fields
+                                )
                             )
-                        )
-                        route_layers.append(
-                            fetch_ign_layer(
-                                bbox_wgs84,
-                                "BDTOPO_V3:troncon_de_route",
-                                f"Voies ({commune['name']})",
-                                status,
-                                property_names="geometrie,nature",
-                            )
-                        )
+
+                    st.write("Téléchargement des données IGN (bâtiments et voies)...")
+                    layers = run_parallel(download_tasks, status)
+                    bat_layers = layers[0::2]
+                    route_layers = layers[1::2]
 
                     union_zone = gpd.GeoSeries(
                         commune_zones,
@@ -1318,13 +1712,17 @@ if scan_communes:
                     )
                     st.session_state.map_center = commune_center
                     st.session_state.scan_data = {
-                        "bat_raw": gpd.GeoDataFrame(
-                            pd.concat(bat_layers, ignore_index=True),
-                            crs="EPSG:4326",
+                        "bat_raw": drop_duplicate_features(
+                            gpd.GeoDataFrame(
+                                pd.concat(bat_layers, ignore_index=True),
+                                crs="EPSG:4326",
+                            )
                         ),
-                        "routes_raw": gpd.GeoDataFrame(
-                            pd.concat(route_layers, ignore_index=True),
-                            crs="EPSG:4326",
+                        "routes_raw": drop_duplicate_features(
+                            gpd.GeoDataFrame(
+                                pd.concat(route_layers, ignore_index=True),
+                                crs="EPSG:4326",
+                            )
                         ),
                         "union_zone": union_zone,
                         "commune_center": commune_center,
@@ -1347,7 +1745,7 @@ if scan_communes:
                         expanded=False,
                     )
             except Exception as e:
-                st.error(f"❌ Erreur lors de l'exécution : {str(e)}")
+                st.error(f"Erreur lors de l'exécution : {str(e)}")
 
         if st.session_state.scan_data is not None:
             st.session_state.active_scan_state = {
@@ -1372,9 +1770,15 @@ if st.session_state.scan_data is not None:
             center_on_results = st.session_state.scan_filter_settings is None
             with st.spinner("Mise à jour des résultats selon les filtres..."):
                 scan_data = st.session_state.scan_data
+                prepared_entry = st.session_state.get("prepared_scan")
+                if prepared_entry is None or prepared_entry[0] is not scan_data:
+                    prepared_entry = (
+                        scan_data,
+                        prepare_footprints(scan_data["bat_raw"], scan_data["routes_raw"]),
+                    )
+                    st.session_state.prepared_scan = prepared_entry
                 results, scan_stats = filter_scan_data(
-                    scan_data["bat_raw"],
-                    scan_data["routes_raw"],
+                    prepared_entry[1],
                     scan_data["union_zone"],
                     dist_route_val,
                     rayon_iso_val,
@@ -1394,10 +1798,7 @@ if st.session_state.scan_data is not None:
                 cached_scan["last_res"] = results
                 cached_scan["scan_stats"] = scan_stats
                 cached_scan["map_center"] = st.session_state.map_center
-                save_persistent_scan_cache(
-                    st.session_state.last_city,
-                    cached_scan,
-                )
+                save_persistent_results(st.session_state.last_city, cached_scan)
             if st.session_state.active_scan_state is not None:
                 st.session_state.active_scan_state["filter_settings"] = list(
                     filter_settings
@@ -1407,7 +1808,7 @@ if st.session_state.scan_data is not None:
                 )
                 save_persistent_active_state(st.session_state.active_scan_state)
         except Exception as e:
-            st.error(f"❌ Erreur lors du filtrage : {str(e)}")
+            st.error(f"Erreur lors du filtrage : {str(e)}")
             st.session_state.last_res = gpd.GeoDataFrame()
             st.session_state.scan_stats = None
     scan_stats = st.session_state.scan_stats
@@ -1420,186 +1821,16 @@ if scan_stats:
 # --- AFFICHAGE RESULTATS ET CARTE ---
 if st.session_state.last_res is not None:
     res = st.session_state.last_res
-    hidden_haven_ids = st.session_state.hidden_havens.get(
-        st.session_state.last_city,
-        set(),
-    )
-    highlighted_haven_ids = st.session_state.highlighted_havens.get(
-        st.session_state.last_city,
-        set(),
-    )
-    visible_res = res.loc[~res.index.isin(hidden_haven_ids)]
-    if not res.empty:
-        st.success(
-            f"✅ {len(res)} Havens détectés "
-            f"({len(visible_res)} visibles sur la carte)."
+    commune_boundary = st.session_state.last_commune_boundary
+    if not res.empty or commune_boundary is not None:
+        display_haven_map(
+            res,
+            commune_boundary,
+            st.session_state.scan_data["commune_center"],
+            st.session_state.last_city,
         )
-
-    if not res.empty or st.session_state.last_commune_boundary is not None:
-        if res.empty:
-            st.warning("⚠️ Aucun Haven trouvé avec ces critères sur cette commune.")
-        st.caption("Cliquez sur un Haven pour agir depuis son info-bulle.")
-        if hidden_haven_ids and st.button(
-            "Réafficher tous les Havens",
-            key="show-hidden-havens",
-        ):
-            st.session_state.hidden_havens[st.session_state.last_city] = set()
-            persist_hidden_havens()
-            st.rerun()
-
-        m = folium.Map(
-            location=st.session_state.scan_data["commune_center"],
-            zoom_start=13,
-            max_zoom=MAX_MAP_ZOOM,
-            tiles=None,
-        )
-        
-        folium.TileLayer(
-            tiles='https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}', 
-            attr='Google', 
-            name='Satellite', 
-            max_zoom=MAX_MAP_ZOOM,
-            max_native_zoom=MAX_MAP_ZOOM,
-            overlay=False,
-            show=False,
-        ).add_to(m)
-        
-        folium.TileLayer(
-            tiles=(
-                'https://data.geopf.fr/wmts?SERVICE=WMTS&VERSION=1.0.0&REQUEST=GetTile'
-                '&LAYER=GEOGRAPHICALGRIDSYSTEMS.PLANIGNV2&STYLE=normal&FORMAT=image/png'
-                '&TILEMATRIXSET=PM_0_19&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}'
-            ),
-            attr='© IGN',
-            name='Carte Standard (IGN)',
-            max_zoom=MAX_MAP_ZOOM,
-            max_native_zoom=19,
-            overlay=False,
-            show=True,
-        ).add_to(m)
-
-        folium.TileLayer(
-            tiles=(
-                'https://data.geopf.fr/wmts?SERVICE=WMTS&VERSION=1.0.0&REQUEST=GetTile'
-                '&LAYER=ORTHOIMAGERY.ORTHOPHOTOS.1950-1965'
-                '&STYLE=BDORTHOHISTORIQUE&FORMAT=image/png'
-                '&TILEMATRIXSET=PM_0_18&TILEMATRIX={z}&TILEROW={y}&TILECOL={x}'
-            ),
-            attr='© IGN - Photographies aériennes historiques',
-            name='Photos aériennes IGN (1950-1965)',
-            max_zoom=MAX_MAP_ZOOM,
-            max_native_zoom=18,
-            overlay=False,
-            show=False,
-        ).add_to(m)
-
-        if st.session_state.last_commune_boundary is not None:
-            folium.GeoJson(
-                st.session_state.last_commune_boundary,
-                name="Contour de la commune",
-                style_function=lambda _: {
-                    "color": "#d32f2f",
-                    "weight": 3,
-                    "fillColor": "#d32f2f",
-                    "fillOpacity": 0.08,
-                },
-            ).add_to(m)
-
-        result_layer = folium.FeatureGroup(name="Havens détectés")
-        city_key_html = html.escape(st.session_state.last_city, quote=True)
-        haven_action_onclick = (
-            "event.preventDefault();event.stopPropagation();"
-            "const actionName=this.dataset.havenAction.toUpperCase();"
-            "const actionId=\"__\"+actionName+\"_HAVEN__:\""
-            "+this.dataset.cityKey+\":\"+this.dataset.havenId+\":\"+Date.now();"
-            "window.parent.postMessage({isStreamlitMessage:true,"
-            "type:\"streamlit:setComponentValue\","
-            "value:{last_object_clicked_popup:actionId},"
-            "dataType:\"json\"},\"*\");return false;"
-        )
-        reopen_haven_popup = st.session_state.reopen_haven_popup
-        for i, (idx, row) in enumerate(visible_res.iterrows()):
-            lat, lon = row.geometry.centroid.y, row.geometry.centroid.x
-            is_highlighted = idx in highlighted_haven_ids
-            highlight_action = "unhighlight" if is_highlighted else "highlight"
-            highlight_label = (
-                "Retirer la surbrillance"
-                if is_highlighted
-                else "Mettre en surbrillance"
-            )
-            pop_html = f"""<div style='font-family:Arial; width:170px;'><b>HAVEN #{i+1}</b><br><small>{int(row['taille_hameau'])} bât.</small><hr>
-            <a href='https://www.google.com/maps/search/?api=1&query={lat},{lon}' target='_blank'>🗺️ Google Maps</a><br>
-            <a href='https://waze.com/ul?ll={lat},{lon}&navigate=yes' target='_blank'>🚙 Waze</a><br>
-            <button type="button" onclick='{haven_action_onclick}' data-haven-action="{highlight_action}" data-haven-id="{idx}" data-city-key="{city_key_html}" style="margin-top:8px;padding:6px 10px;background:#facc15;color:#111827;border:0;border-radius:6px;cursor:pointer;font-weight:bold;width:100%;">✨ {highlight_label}</button><br>
-            <button type="button" onclick='{haven_action_onclick}' data-haven-action="hide" data-haven-id="{idx}" data-city-key="{city_key_html}" style="margin-top:6px;padding:6px 10px;background:#15803d;color:white;border:0;border-radius:6px;cursor:pointer;font-weight:bold;width:100%;">Masquer ce Haven</button></div>"""
-
-            if is_highlighted:
-                icon_c = (
-                    f'<div class="haven-highlight-marker" style="background:#ffeb3b;'
-                    f'border:4px solid #e11d48;border-radius:50%;width:34px;height:34px;'
-                    f'color:#111827;font-weight:900;font-size:14px;display:flex;'
-                    f'justify-content:center;align-items:center;'
-                    f'box-shadow:0 0 0 5px rgba(225,29,72,.72),'
-                    f'0 0 24px 10px rgba(255,235,59,.95);">'
-                    f'{i+1}</div>'
-                )
-                marker_size = (42, 42)
-                marker_anchor = (21, 21)
-            else:
-                icon_c = (
-                    f'<div style="background-color:red;border:2px solid white;'
-                    f'border-radius:50%;width:22px;height:22px;color:white;'
-                    f'font-weight:bold;font-size:10px;display:flex;'
-                    f'justify-content:center;align-items:center;">{i+1}</div>'
-                )
-                marker_size = (26, 26)
-                marker_anchor = (13, 13)
-            folium.Marker(
-                [lat, lon],
-                popup=folium.Popup(
-                    pop_html,
-                    max_width=200,
-                    show=str(idx) == reopen_haven_popup,
-                ),
-                icon=folium.DivIcon(
-                    html=icon_c,
-                    icon_size=marker_size,
-                    icon_anchor=marker_anchor,
-                ),
-                zIndexOffset=1000 if is_highlighted else 0,
-            ).add_to(result_layer)
-
-        st.session_state.reopen_haven_popup = None
-        result_layer.add_to(m)
-        folium.LayerControl(position="topright", collapsed=False).add_to(m)
-        haven_marker_style = MacroElement()
-        haven_marker_style._template = Template(
-            """
-            {% macro script(this, kwargs) %}
-            (function() {
-                const markerStyle = document.createElement("style");
-                markerStyle.textContent =
-                    "@keyframes haven-highlight-pulse {"
-                    + "0%, 100% { transform: scale(1); }"
-                    + "50% { transform: scale(1.16); }"
-                    + "}"
-                    + ".haven-highlight-marker {"
-                    + "animation: haven-highlight-pulse 1.4s ease-in-out infinite;"
-                    + "transform-origin: center;"
-                    + "}"
-                    + "@media (prefers-reduced-motion: reduce) {"
-                    + ".haven-highlight-marker { animation: none !important; }"
-                    + "}";
-                document.head.appendChild(markerStyle);
-            })();
-            {% endmacro %}
-            """
-        )
-        m.add_child(haven_marker_style)
-        display_haven_map(m)
-
         if not res.empty:
             csv = res[['taille_hameau', 'd_route']].assign(lat=res.geometry.centroid.y, lon=res.geometry.centroid.x).to_csv(index=False)
-            st.download_button("📥 Télécharger CSV", csv, "haven_radar.csv", "text/csv")
-    elif st.session_state.last_commune_boundary is None:
-        st.warning("⚠️ Aucun Haven trouvé avec ces critères sur cette commune.")
+            st.download_button("Télécharger la liste (CSV)", csv, "haven_radar.csv", "text/csv")
+    elif commune_boundary is None:
+        st.warning("Aucun Haven avec ces critères sur cette commune. Essayez le profil « Moins isolé ».")
