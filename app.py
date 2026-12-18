@@ -13,6 +13,7 @@ import time
 import unicodedata
 import warnings
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from pathlib import Path
 
 import folium
@@ -30,33 +31,62 @@ from sklearn.neighbors import NearestNeighbors
 warnings.filterwarnings("ignore")
 st.set_page_config(page_title="Haven Radar | Maisons isolées en pleine nature", layout="wide")
 
+
+def read_positive_int_env(name, default):
+    """Lit un entier strictement positif dans l'environnement, sinon `default`."""
+    try:
+        value = int(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
 IS_MOBILE = "Mobi" in (st.context.headers.get("User-Agent") or "")
 IGN_WFS_URL = "https://data.geopf.fr/wfs/ows"
 IGN_WFS_PAGE_SIZE = 1000
-IGN_MAX_PARALLEL_REQUESTS = 6
-IGN_REQUEST_SLOTS = threading.BoundedSemaphore(IGN_MAX_PARALLEL_REQUESTS)
+IGN_MAX_PARALLEL_REQUESTS = read_positive_int_env("IGN_MAX_PARALLEL_REQUESTS", 4)
+
+
+@st.cache_resource(show_spinner=False)
+def get_ign_shared_resources():
+    """Objets de synchronisation communs à toutes les sessions du processus."""
+    return {
+        "request_slots": threading.BoundedSemaphore(IGN_MAX_PARALLEL_REQUESTS),
+        "locks_guard": threading.Lock(),
+        "commune_locks": {},  # city_key -> [verrou, nombre d'utilisateurs]
+    }
+
+
+IGN_SHARED = get_ign_shared_resources()
+IGN_REQUEST_SLOTS = IGN_SHARED["request_slots"]
 IGN_THREAD_LOCAL = threading.local()
 GEO_API_COMMUNES_URL = "https://geo.api.gouv.fr/communes"
 COMMUNE_INDEX_PATH = Path(__file__).resolve().parent / "cache" / "communes.json"
 COMMUNE_INDEX_MAX_AGE_S = 30 * 24 * 3600
 MAX_COMMUNE_SUGGESTIONS = 40
-# Déposez vos propres images dans ce dossier pour remplacer celles de Wikimedia Commons.
+# Images affichées sur la page d'accueil.
 LOCAL_PHOTOS_DIR = Path(__file__).resolve().parent / "photos"
-COMMONS_API_URL = "https://commons.wikimedia.org/w/api.php"
-COMMONS_HEADERS = {"User-Agent": "HavenRadar/1.0 (application locale de recherche)"}
-COMMONS_PHOTOS = (
-    "File:2017-04 Le Teilleul abandoned house 01.jpg",
-    "File:Ferme Rudel, Sainte-Eulalie, Ardèche, France 01.jpg",
-    "File:2017-04 Le Teilleul abandoned house 06.jpg",
-    "File:Villiers-en-Bière Fortoiseau ruines de la ferme du château.jpg",
-    "File:Chaumière Saint-Philbert2.jpg",
-    "File:Maison-cevenole.JPG",
-)
-COMMONS_FALLBACK_CATEGORY = "Category:Abandoned houses in France"
 PHOTO_COUNT = 5
 MAX_ISOLATION_RADIUS_M = 600
 SEARCH_BORDER_BUFFER_M = 800
 MAX_MAP_ZOOM = 22
+MAX_SURFACE_M2 = 500  # Curseur au maximum : aucune limite haute.
+BUILDING_FIELDS = "geometrie,nature,usage_1,usage_2,etat_de_l_objet,nombre_de_logements"
+# Type affiché -> (couleur du repère, pictogramme SVG).
+BUILDING_STYLES = {
+    "Maison": ("#d32f2f", '<path d="M3 11 12 3l9 8h-2.5v9h-5v-6h-3v6h-5v-9z"/>'),
+    "Grange ou annexe": (
+        "#8d5524",
+        '<path d="M2 10 6 5l6-3 6 3 4 5h-2v11H4V10z"/>'
+        '<path d="M8 13h8v8H8zm0 0 8 8m0-8-8 8" fill="none" stroke="#fff" stroke-width="1.6"/>',
+    ),
+    "Usage non précisé": (
+        "#546e7a",
+        '<path d="M4 21V8l8-4 8 4v13z"/>'
+        '<path d="M9.5 11.5a2.5 2.5 0 1 1 3.5 2.3c-.8.4-1 .8-1 1.7m0 2v1.5" '
+        'fill="none" stroke="#fff" stroke-width="1.8"/>',
+    ),
+}
 SMALL_PATH_NATURES = {"Chemin", "Sentier", "Escalier"}
 SEARCH_PROFILES = (
     ("very-isolated", "Très isolé", 100, 200),
@@ -64,9 +94,17 @@ SEARCH_PROFILES = (
     ("less-isolated", "Moins isolé", 25, 60),
 )
 PERSISTENT_SCAN_CACHE_DIR = Path(__file__).resolve().parent / "cache" / "scans"
-PERSISTENT_ACTIVE_SCAN_PATH = (
-    Path(__file__).resolve().parent / "cache" / "active_scan.json"
-)
+SCAN_CACHE_VERSION = 3
+SCAN_CACHE_MAX_AGE_S = 7 * 24 * 3600
+SCAN_CACHE_MAX_TOTAL_MB = 500
+
+
+class NeighborLookupError(RuntimeError):
+    pass
+
+
+class IgnPageRejected(RuntimeError):
+    """IGN refuse une page de résultats (HTTP 400)."""
 
 
 def persistent_scan_path(city_key):
@@ -74,18 +112,47 @@ def persistent_scan_path(city_key):
     return PERSISTENT_SCAN_CACHE_DIR / f"{city_hash}.pkl"
 
 
-def persistent_results_path(city_key):
-    return persistent_scan_path(city_key).with_suffix(".results.pkl")
+def prune_scan_cache(max_age_s=SCAN_CACHE_MAX_AGE_S, max_total_mb=SCAN_CACHE_MAX_TOTAL_MB):
+    """Supprime les caches expirés, puis les plus anciens au-delà de la taille maximale."""
+    if not PERSISTENT_SCAN_CACHE_DIR.is_dir():
+        return
+    now = time.time()
+    kept = []
+    for path in PERSISTENT_SCAN_CACHE_DIR.iterdir():
+        try:
+            info = path.stat()
+            if not path.is_file():
+                continue
+            # Les anciens .results.pkl contenaient des données propres à un utilisateur.
+            if path.name.endswith(".results.pkl") or now - info.st_mtime > max_age_s:
+                path.unlink(missing_ok=True)
+                continue
+        except OSError:
+            continue  # Déjà supprimé par une autre session, ou inaccessible.
+        kept.append((info.st_mtime, info.st_size, path))
+
+    total_size = sum(size for _, size, _ in kept)
+    for _, size, path in sorted(kept):
+        if total_size <= max_total_mb * 1024 * 1024:
+            break
+        if path.name.startswith(".scan-cache-"):
+            continue  # Écriture en cours dans une autre session.
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            continue
+        total_size -= size
 
 
 def load_persistent_scan_cache(city_key):
     scan_path = persistent_scan_path(city_key)
-    if not scan_path.exists():
-        return None
-
     try:
+        if time.time() - scan_path.stat().st_mtime > SCAN_CACHE_MAX_AGE_S:
+            return None
         with scan_path.open("rb") as cache_file:
             saved_scan = pickle.load(cache_file)
+    except FileNotFoundError:
+        return None
     except (
         OSError,
         EOFError,
@@ -98,25 +165,28 @@ def load_persistent_scan_cache(city_key):
         st.error(f"Le cache local de cette recherche est illisible : {exc}")
         return None
 
+    # Un ancien format est simplement ignoré, puis remplacé.
     if (
         not isinstance(saved_scan, dict)
-        or saved_scan.get("version") != 1
+        or saved_scan.get("version") != SCAN_CACHE_VERSION
         or not isinstance(saved_scan.get("scan"), dict)
     ):
-        st.error("Le cache local de cette recherche a un format non reconnu.")
         return None
 
     scan = saved_scan["scan"]
-    results_path = persistent_results_path(city_key)
-    if results_path.exists():
-        try:
-            with results_path.open("rb") as results_file:
-                scan.update(pickle.load(results_file))
-        except Exception as exc:
-            # Sans ce fichier, les résultats sont simplement recalculés.
-            st.warning(f"Derniers résultats illisibles, ils seront recalculés : {exc}")
-            scan.update(filter_settings=None, last_res=None, scan_stats=None)
-    return scan
+    return new_session_scan(scan["scan_data"], scan["boundary"])
+
+
+def new_session_scan(scan_data, boundary):
+    """Construit l'entrée de session, sans résultat filtré, à partir des données IGN."""
+    return {
+        "scan_data": scan_data,
+        "boundary": boundary,
+        "map_center": scan_data["commune_center"],
+        "filter_settings": None,
+        "last_res": None,
+        "scan_stats": None,
+    }
 
 
 def get_cached_scan(city_key):
@@ -132,6 +202,7 @@ def write_pickle_atomically(target_path, payload):
     temporary_path = None
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
+        prune_scan_cache()
         with tempfile.NamedTemporaryFile(
             mode="wb",
             prefix=".scan-cache-",
@@ -141,6 +212,7 @@ def write_pickle_atomically(target_path, payload):
             temporary_path = Path(cache_file.name)
             pickle.dump(payload, cache_file, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(temporary_path, target_path)
+        prune_scan_cache()  # La limite de taille inclut le nouveau fichier.
     except (OSError, pickle.PicklingError, TypeError) as exc:
         st.error(f"Impossible d'enregistrer le cache de cette recherche : {exc}")
     finally:
@@ -152,87 +224,36 @@ def write_pickle_atomically(target_path, payload):
 
 
 def save_persistent_scan_cache(city_key, scan):
-    """Enregistre le scan complet (données IGN comprises)."""
-    # Un ancien fichier de résultats ne doit pas écraser ce nouveau scan.
-    persistent_results_path(city_key).unlink(missing_ok=True)
+    """Enregistre uniquement les données IGN, identiques pour tous les utilisateurs."""
     write_pickle_atomically(
-        persistent_scan_path(city_key), {"version": 1, "scan": scan}
-    )
-
-
-def save_persistent_results(city_key, scan):
-    """Après un changement de filtre, évite de réécrire toutes les données IGN."""
-    write_pickle_atomically(
-        persistent_results_path(city_key),
+        persistent_scan_path(city_key),
         {
-            key: scan.get(key)
-            for key in ("filter_settings", "last_res", "scan_stats", "map_center")
+            "version": SCAN_CACHE_VERSION,
+            "scan": {"scan_data": scan["scan_data"], "boundary": scan["boundary"]},
         },
     )
 
 
-def load_persistent_active_state():
-    if not PERSISTENT_ACTIVE_SCAN_PATH.exists():
-        return None
-
+@contextmanager
+def commune_scan_lock(city_key, status):
+    """Un seul téléchargement à la fois par recherche, toutes sessions confondues."""
+    with IGN_SHARED["locks_guard"]:
+        entry = IGN_SHARED["commune_locks"].setdefault(city_key, [threading.Lock(), 0])
+        entry[1] += 1
+    acquired = False
     try:
-        with PERSISTENT_ACTIVE_SCAN_PATH.open(encoding="utf-8") as state_file:
-            saved_state = json.load(state_file)
-    except (OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
-        st.error(f"L'état de la dernière recherche est illisible : {exc}")
-        return None
-
-    if (
-        not isinstance(saved_state, dict)
-        or saved_state.get("version") != 1
-        or not isinstance(saved_state.get("active_scan_state"), dict)
-    ):
-        st.error("L'état de la dernière recherche a un format non reconnu.")
-        return None
-    return saved_state["active_scan_state"]
-
-
-def save_persistent_active_state(active_scan_state):
-    temporary_path = None
-    try:
-        PERSISTENT_ACTIVE_SCAN_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            prefix=".active-scan-",
-            dir=PERSISTENT_ACTIVE_SCAN_PATH.parent,
-            delete=False,
-        ) as state_file:
-            temporary_path = Path(state_file.name)
-            json.dump(
-                {"version": 1, "active_scan_state": active_scan_state},
-                state_file,
-                ensure_ascii=False,
-            )
-        os.replace(temporary_path, PERSISTENT_ACTIVE_SCAN_PATH)
-    except (OSError, TypeError, ValueError) as exc:
-        st.error(f"Impossible d'enregistrer l'état de la recherche : {exc}")
+        acquired = entry[0].acquire(blocking=False)
+        while not acquired:
+            status.update(label="Cette recherche est déjà en cours, patientez...")
+            acquired = entry[0].acquire(timeout=0.5)
+        yield
     finally:
-        if temporary_path is not None and temporary_path.exists():
-            try:
-                temporary_path.unlink()
-            except OSError as exc:
-                st.error(f"Impossible de nettoyer le fichier temporaire : {exc}")
-
-
-def serialize_hidden_havens():
-    return {
-        city_key: sorted(int(haven_id) for haven_id in haven_ids)
-        for city_key, haven_ids in st.session_state.hidden_havens.items()
-        if haven_ids
-    }
-
-
-def persist_hidden_havens():
-    active_scan_state = st.session_state.active_scan_state
-    if isinstance(active_scan_state, dict):
-        active_scan_state["hidden_havens"] = serialize_hidden_havens()
-        save_persistent_active_state(active_scan_state)
+        if acquired:
+            entry[0].release()
+        with IGN_SHARED["locks_guard"]:
+            entry[1] -= 1
+            if entry[1] == 0:
+                IGN_SHARED["commune_locks"].pop(city_key, None)
 
 
 def request_geo_api(params, timeout=(10, 45), status=None):
@@ -585,6 +606,17 @@ def request_ign_page(params, type_name, label, status):
             time.sleep(time_to_wait)
             continue
 
+        if response.status_code == 400:
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+                continue
+            detail = " ".join(response.text.split())[:300] or "réponse vide"
+            print(f"IGN HTTP 400 - {response.url} - {detail}", flush=True)
+            error = f"Le service IGN a refusé la requête pour {label} : {detail}"
+            if params.get("STARTINDEX"):
+                raise IgnPageRejected(error)
+            raise RuntimeError(error)
+
         if response.status_code in {429, 500, 502, 503, 504}:
             if attempt == 2:
                 response.raise_for_status()
@@ -630,65 +662,6 @@ def request_ign_page(params, type_name, label, status):
     return page, total_features
 
 
-def strip_tags(text):
-    return html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
-
-
-@st.cache_data(ttl=24 * 3600, show_spinner=False)
-def fetch_commons_photos():
-    def query(extra):
-        response = requests.get(
-            COMMONS_API_URL,
-            params={
-                "action": "query",
-                "format": "json",
-                "prop": "imageinfo",
-                "iiprop": "url|extmetadata|mime",
-                "iiurlwidth": 960,
-                **extra,
-            },
-            headers=COMMONS_HEADERS,
-            timeout=(3, 8),
-        )
-        response.raise_for_status()
-        return list(response.json().get("query", {}).get("pages", {}).values())
-
-    def to_photo(page):
-        info = (page.get("imageinfo") or [{}])[0]
-        if info.get("mime") != "image/jpeg" or not info.get("thumburl"):
-            return None
-        metadata = info.get("extmetadata", {})
-        author = strip_tags(metadata.get("Artist", {}).get("value")) or "auteur non précisé"
-        license_name = strip_tags(metadata.get("LicenseShortName", {}).get("value"))
-        return {
-            "title": page.get("title", ""),
-            "src": info["thumburl"],
-            "page": info.get("descriptionurl", ""),
-            "credit": ", ".join(filter(None, (author[:60], license_name))),
-        }
-
-    pages = {page.get("title"): page for page in query({"titles": "|".join(COMMONS_PHOTOS)})}
-    photos = [to_photo(pages[title]) for title in COMMONS_PHOTOS if title in pages]
-    photos = [photo for photo in photos if photo]
-    if len(photos) < PHOTO_COUNT:
-        extra = query(
-            {
-                "generator": "categorymembers",
-                "gcmtitle": COMMONS_FALLBACK_CATEGORY,
-                "gcmtype": "file",
-                "gcmlimit": 20,
-            }
-        )
-        known = {photo["title"] for photo in photos}
-        for page in extra:
-            photo = to_photo(page)
-            if photo and photo["title"] not in known:
-                photos.append(photo)
-    if not photos:
-        raise ValueError("Aucune photo reçue.")
-    return photos[:PHOTO_COUNT]
-
-
 def load_local_photos():
     if not LOCAL_PHOTOS_DIR.is_dir():
         return []
@@ -697,8 +670,11 @@ def load_local_photos():
     for path in sorted(LOCAL_PHOTOS_DIR.iterdir()):
         kind = mime_types.get(path.suffix.lower())
         if kind:
-            data = base64.b64encode(path.read_bytes()).decode("ascii")
-            photos.append({"src": f"data:image/{kind};base64,{data}", "page": "", "credit": ""})
+            try:
+                data = base64.b64encode(path.read_bytes()).decode("ascii")
+            except OSError:
+                continue
+            photos.append({"src": f"data:image/{kind};base64,{data}"})
         if len(photos) == PHOTO_COUNT:
             break
     return photos
@@ -708,10 +684,11 @@ def render_photo_gallery():
     """Occupe la place de la carte tant qu'aucune recherche n'a été lancée."""
     photos = load_local_photos()
     if not photos:
-        try:
-            photos = fetch_commons_photos()
-        except (requests.exceptions.RequestException, ValueError):
-            return []
+        st.info(
+            "Haven Radar repère, à partir des données IGN, les maisons éloignées "
+            "des routes et des voisins. Choisissez une commune pour commencer."
+        )
+        return
     figures = "".join(
         f'<figure><img src="{html.escape(photo["src"], quote=True)}" '
         'alt="Vieille bâtisse en pierre à restaurer"></figure>'
@@ -721,23 +698,45 @@ def render_photo_gallery():
         f'<div class="haven-gallery count-{len(photos)}">{figures}</div>',
         unsafe_allow_html=True,
     )
-    return photos
 
 
-def render_photo_credits(photos):
-    """La licence CC BY-SA impose de citer les auteurs : une ligne repliée suffit."""
-    links = "".join(
-        f'<li><a href="{html.escape(photo["page"], quote=True)}" target="_blank">'
-        f'{html.escape(photo["credit"])}</a></li>'
-        for photo in photos
-        if photo["credit"]
-    )
-    if links:
-        st.markdown(
-            '<details class="haven-credits"><summary>Crédits photos (Wikimedia Commons)'
-            f"</summary><ul>{links}</ul></details>",
-            unsafe_allow_html=True,
+def fetch_ign_tiles(bounds, base_params, type_name, label, status, max_depth=7):
+    """Récupère une emprise par carreaux d'une seule page, sans aucune pagination."""
+
+    def get_tile(tile, tile_status):
+        bbox = ",".join(str(value) for value in tile)
+        params = {**base_params, "BBOX": f"{bbox},EPSG:4326", "STARTINDEX": 0}
+        return request_ign_page(params, type_name, label, tile_status)
+
+    features = {}
+    tiles = [bounds]
+    for depth in range(max_depth + 1):
+        results = run_parallel(
+            [lambda s, tile=tile: get_tile(tile, s) for tile in tiles], status
         )
+        too_dense = []
+        for tile, (page, total) in zip(tiles, results):
+            truncated = (
+                len(page) < total if total is not None
+                else len(page) >= IGN_WFS_PAGE_SIZE
+            )
+            if truncated:
+                minx, miny, maxx, maxy = tile
+                midx, midy = (minx + maxx) / 2, (miny + maxy) / 2
+                too_dense += [
+                    (minx, miny, midx, midy), (midx, miny, maxx, midy),
+                    (minx, midy, midx, maxy), (midx, midy, maxx, maxy),
+                ]
+                continue
+            # Un objet à cheval sur deux carreaux n'est gardé qu'une fois.
+            for feature in page:
+                key = feature.get("id") or json.dumps(feature, sort_keys=True)
+                features[key] = feature
+        status.update(label=f"{label} : {len(features):,} objets reçus")
+        if not too_dense:
+            return list(features.values())
+        tiles = too_dense
+    raise RuntimeError(f"Zone trop dense pour récupérer la couche IGN {type_name}.")
 
 
 def fetch_ign_layer(
@@ -771,39 +770,45 @@ def fetch_ign_layer(
         params = {**base_params, "STARTINDEX": start_index}
         return request_ign_page(params, type_name, label, page_status)
 
-    features, total_features = get_page(0, status)
-    page_size = len(features)
+    try:
+        features, total_features = get_page(0, status)
+        page_size = len(features)
 
-    # La première page indique le total : les suivantes partent en parallèle.
-    if total_features is not None and 0 < page_size < total_features:
-        status.update(label=f"{label} : {total_features:,} objets à recevoir")
-        offsets = range(page_size, total_features, page_size)
-        pages = run_parallel(
-            [lambda s, offset=offset: get_page(offset, s) for offset in offsets],
-            status,
-        )
-        for offset, (page, _) in zip(offsets, pages):
-            if len(features) != offset:
-                break  # page incomplète : on reprend séquentiellement ci-dessous
+        # La première page indique le total : les suivantes partent en parallèle.
+        if total_features is not None and 0 < page_size < total_features:
+            status.update(label=f"{label} : {total_features:,} objets à recevoir")
+            offsets = range(page_size, total_features, page_size)
+            pages = run_parallel(
+                [lambda s, offset=offset: get_page(offset, s) for offset in offsets],
+                status,
+            )
+            for offset, (page, _) in zip(offsets, pages):
+                if len(features) != offset:
+                    break  # page incomplète : on reprend séquentiellement ci-dessous
+                features.extend(page)
+
+        last_page_size = page_size
+        while (
+            len(features) < total_features
+            if total_features is not None
+            else last_page_size == IGN_WFS_PAGE_SIZE
+        ):
+            page, total_features = get_page(len(features), status)
+            if not page:
+                if total_features is not None and len(features) < total_features:
+                    raise RuntimeError(
+                        f"Pagination WFS incomplète pour {type_name} : "
+                        f"{len(features)} objets reçus sur {total_features}."
+                    )
+                break
             features.extend(page)
-
-    last_page_size = page_size
-    while (
-        len(features) < total_features
-        if total_features is not None
-        else last_page_size == IGN_WFS_PAGE_SIZE
-    ):
-        page, total_features = get_page(len(features), status)
-        if not page:
-            if total_features is not None and len(features) < total_features:
-                raise RuntimeError(
-                    f"Pagination WFS incomplète pour {type_name} : "
-                    f"{len(features)} objets reçus sur {total_features}."
-                )
-            break
-        features.extend(page)
-        last_page_size = len(page)
-        status.update(label=f"{label} : {len(features):,} objets reçus")
+            last_page_size = len(page)
+            status.update(label=f"{label} : {len(features):,} objets reçus")
+    except IgnPageRejected:
+        if polygon is None:
+            raise
+        status.update(label=f"{label} : téléchargement par petites zones...")
+        features = fetch_ign_tiles(polygon.bounds, base_params, type_name, label, status)
 
     if not features:
         return gpd.GeoDataFrame(geometry=[], crs="EPSG:4326")
@@ -818,6 +823,103 @@ def drop_duplicate_features(layer):
     if "nature" in layer.columns:
         keys["nature"] = layer["nature"]
     return layer.loc[~keys.duplicated()].reset_index(drop=True)
+
+
+def download_scan(commune_name, department_code, include_neighbors, status):
+    """Télécharge les données IGN d'une recherche, sans appliquer aucun filtre."""
+    if include_neighbors:
+        try:
+            scan_communes = fetch_touching_communes(commune_name, department_code, status)
+        except (requests.exceptions.RequestException, RuntimeError, ValueError) as exc:
+            raise NeighborLookupError(str(exc)) from exc
+    else:
+        scan_communes = [{"name": commune_name, "department_code": department_code}]
+
+    download_tasks = []
+    commune_zones = []
+    commune_boundaries = []
+    commune_center = None
+    for index, commune in enumerate(scan_communes, start=1):
+        status.update(
+            label=f"Commune {index}/{len(scan_communes)} : {commune['name']}"
+        )
+        st.write(
+            f"{index}/{len(scan_communes)} - "
+            f"Localisation de {commune['name']}..."
+        )
+        if include_neighbors:
+            boundary_wgs84 = commune["boundary"]
+        else:
+            _, boundary_wgs84 = fetch_selected_commune(
+                commune["name"],
+                commune["department_code"],
+                status,
+            )
+        union_zone = (
+            gpd.GeoSeries([boundary_wgs84], crs=4326)
+            .to_crs(epsg=2154)
+            .union_all()
+        )
+        commune_zones.append(union_zone)
+        commune_boundaries.append(boundary_wgs84)
+        if commune_center is None:
+            boundary_center = boundary_wgs84.centroid
+            commune_center = [
+                boundary_center.y,
+                boundary_center.x,
+            ]
+
+        bbox_m = union_zone.buffer(
+            SEARCH_BORDER_BUFFER_M + MAX_ISOLATION_RADIUS_M
+        )
+        bbox_wgs84 = (
+            gpd.GeoSeries([bbox_m], crs=2154)
+            .to_crs(epsg=4326)
+            .iloc[0]
+        )
+
+        for type_name, layer_label, fields in (
+            ("BDTOPO_V3:batiment", "Bâtiments", BUILDING_FIELDS),
+            ("BDTOPO_V3:troncon_de_route", "Voies", "geometrie,nature"),
+        ):
+            download_tasks.append(
+                lambda task_status, bbox=bbox_wgs84, kind=type_name,
+                name=f"{layer_label} ({commune['name']})", fields=fields:
+                fetch_ign_layer(
+                    bbox, kind, name, task_status, property_names=fields
+                )
+            )
+
+    st.write("Téléchargement des données IGN (bâtiments et voies)...")
+    layers = run_parallel(download_tasks, status)
+    bat_layers = layers[0::2]
+    route_layers = layers[1::2]
+
+    union_zone = gpd.GeoSeries(
+        commune_zones,
+        crs=2154,
+    ).union_all()
+    boundary_wgs84 = gpd.GeoSeries(
+        commune_boundaries,
+        crs=4326,
+    ).union_all()
+    scan_data = {
+        "bat_raw": drop_duplicate_features(
+            gpd.GeoDataFrame(
+                pd.concat(bat_layers, ignore_index=True),
+                crs="EPSG:4326",
+            )
+        ),
+        "routes_raw": drop_duplicate_features(
+            gpd.GeoDataFrame(
+                pd.concat(route_layers, ignore_index=True),
+                crs="EPSG:4326",
+            )
+        ),
+        "union_zone": union_zone,
+        "commune_center": commune_center,
+    }
+    return new_session_scan(scan_data, boundary_wgs84.__geo_interface__)
 
 
 def exclude_small_paths(routes):
@@ -877,6 +979,78 @@ def prepare_footprints(bat_raw, routes_raw):
     bat["d_route"] = nearest.groupby(nearest.index)["d_route"].min()
 
     return bat, scan_stats
+
+
+def annotate_footprints(prepared, bat_raw):
+    """Ajoute à chaque empreinte fusionnée sa surface, son type et l'état de ruine."""
+    bat, scan_stats = prepared
+    if bat is None:
+        return prepared
+    bat = bat.copy()
+    bat["surface_m2"] = bat.geometry.area.round().astype(int)
+
+    raw = bat_raw[bat_raw.geometry.type.isin(["Polygon", "MultiPolygon"])].to_crs(bat.crs)
+    raw = raw.reindex(columns=["geometry", "nature", "usage_1", "usage_2",
+                               "etat_de_l_objet", "nombre_de_logements"])
+    usages = raw[["usage_1", "usage_2"]]
+    logements = pd.to_numeric(raw["nombre_de_logements"], errors="coerce")
+    flags = gpd.GeoDataFrame(
+        {
+            "maison": usages.eq("Résidentiel").any(axis=1) | (logements > 0),
+            "grange": usages.isin(["Agricole", "Annexe"]).any(axis=1)
+            | raw["nature"].isin(["Silo", "Serre"]),
+            "ruine": raw["etat_de_l_objet"].eq("En ruine"),
+        },
+        geometry=raw.geometry.buffer(0).representative_point(),
+        crs=bat.crs,
+    )
+    joined = gpd.sjoin(flags, bat[["geometry"]], how="inner", predicate="intersects")
+    found = joined.groupby("index_right")[["maison", "grange", "ruine"]].any()
+    found = found.reindex(bat.index, fill_value=False).astype(bool)
+    # Une maison avec sa grange accolée reste une maison.
+    bat["type_bati"] = np.select(
+        [found["maison"], found["grange"]],
+        ["Maison", "Grange ou annexe"],
+        default="Usage non précisé",
+    )
+    bat["en_ruine"] = found["ruine"]
+    return bat, scan_stats
+
+
+def filter_by_surface(results, scan_stats, surface_range):
+    """Choisit les bâtiments signalés ; le voisinage a déjà été compté avec tous."""
+    minimum, maximum = surface_range
+    if not results.empty:
+        keep = results["surface_m2"] >= minimum
+        if maximum < MAX_SURFACE_M2:
+            keep &= results["surface_m2"] <= maximum
+        results = results[keep].copy()
+    scan_stats["Havens après filtre de surface"] = len(results)
+    return results, scan_stats
+
+
+def haven_icon_html(number, building_type, is_ruin, highlighted):
+    """Repère décalé en haut à droite du bâtiment, relié par un court trait."""
+    color, shape = BUILDING_STYLES[building_type]
+    border = f"3px {'dashed' if is_ruin else 'solid'} {'#e11d48' if highlighted else '#111827' if is_ruin else '#ffffff'}"
+    background = "#ffeb3b" if highlighted else "#ffffff"
+    glow = "0 0 0 4px rgba(225,29,72,.7),0 0 18px 8px rgba(255,235,59,.9)" if highlighted else (
+        "0 1px 5px rgba(0,0,0,.6)"
+    )
+    animation = ' class="haven-highlight-marker"' if highlighted else ""
+    return (
+        '<div style="position:relative;width:60px;height:60px;">'
+        '<svg width="60" height="60" style="position:absolute;left:0;top:0;">'
+        '<path d="M5 55 26 34" stroke="#000" stroke-width="4" opacity=".5"/>'
+        '<path d="M5 55 26 34" stroke="#fff" stroke-width="2"/></svg>'
+        f'<div{animation} style="position:absolute;right:0;top:0;width:34px;height:34px;'
+        f'box-sizing:border-box;border-radius:50%;border:{border};background:{background};'
+        f'box-shadow:{glow};display:flex;align-items:center;justify-content:center;">'
+        f'<svg width="22" height="22" viewBox="0 0 24 24" fill="{color}">{shape}</svg></div>'
+        f'<div style="position:absolute;right:-5px;top:25px;min-width:15px;padding:0 2px;'
+        f'border-radius:8px;background:{color};color:#fff;font:700 10px/15px Arial;'
+        f'text-align:center;">{number}</div></div>'
+    )
 
 
 def filter_scan_data(prepared, union_zone, dist_route_val, rayon_iso_val, taille_groupe_max):
@@ -1031,36 +1205,10 @@ if 'rayon_iso_val' not in st.session_state:
     st.session_state.rayon_iso_val = 120
 if 'taille_groupe_max' not in st.session_state:
     st.session_state.taille_groupe_max = 3
+if 'surface_range' not in st.session_state:
+    st.session_state.surface_range = (0, MAX_SURFACE_M2)
 if 'active_scan_state' not in st.session_state:
     st.session_state.active_scan_state = None
-
-if not st.session_state.get("persistent_scan_state_loaded", False):
-    active_scan_state = load_persistent_active_state()
-    if active_scan_state is not None:
-        saved_hidden_havens = active_scan_state.get("hidden_havens", {})
-        if isinstance(saved_hidden_havens, dict):
-            st.session_state.hidden_havens.update(
-                {
-                    city_key: {
-                        haven_id
-                        for haven_id in haven_ids
-                        if type(haven_id) is int and haven_id >= 0
-                    }
-                    for city_key, haven_ids in saved_hidden_havens.items()
-                    if isinstance(city_key, str) and isinstance(haven_ids, list)
-                }
-            )
-        # Démarrage neutre : on garde l'historique et les Havens masqués,
-        # mais aucune commune n'est rouverte automatiquement.
-        search_history = active_scan_state.get("search_history", [])
-        if isinstance(search_history, list):
-            st.session_state.search_history = [
-                tuple(entry)
-                for entry in search_history
-                if isinstance(entry, (list, tuple)) and len(entry) == 2
-            ]
-        st.session_state.active_scan_state = active_scan_state
-    st.session_state.persistent_scan_state_loaded = True
 
 
 def apply_search_profile(distance_from_route, isolation_radius):
@@ -1125,7 +1273,6 @@ def remove_search_history_entry(entry):
     active_scan_state = st.session_state.active_scan_state
     if isinstance(active_scan_state, dict):
         active_scan_state["search_history"] = st.session_state.search_history
-        save_persistent_active_state(active_scan_state)
 
 
 def apply_commune_suggestion(selection):
@@ -1316,14 +1463,17 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
             f"dont {len(visible_res)} visibles sur la carte."
         )
     if res.empty:
-        st.warning("Aucun Haven avec ces critères sur cette commune. Essayez le profil « Moins isolé ».")
+        st.warning("Aucun Haven avec ces critères sur cette commune. Essayez le profil « Moins isolé » ou élargissez la surface.")
     st.caption("Cliquez sur un point de la carte pour obtenir l'itinéraire, le mettre en surbrillance ou le masquer.")
+    st.caption(
+        "Maison (rouge), grange ou annexe (brun), usage non précisé (gris). "
+        "Contour en pointillés : ruine."
+    )
     if hidden_haven_ids and st.button(
         "Réafficher tous les Havens",
         key="show-hidden-havens",
     ):
         st.session_state.hidden_havens[city_key] = set()
-        persist_hidden_havens()
 
     map_base_key = (city_key, tuple(commune_center), id(commune_boundary))
     if st.session_state.get("haven_map_base_key") != map_base_key:
@@ -1356,43 +1506,27 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
             if is_highlighted
             else "Mettre en surbrillance"
         )
-        pop_html = f"""<div style='font-family:Arial; width:170px;'><b>HAVEN #{i+1}</b><br><small>{int(row['taille_hameau'])} bât.</small><hr>
+        ruin_label = " · en ruine" if row["en_ruine"] else ""
+        pop_html = f"""<div style='font-family:Arial; width:170px;'><b>HAVEN #{i+1}</b><br><b>{row['type_bati']}</b>{ruin_label}<br><small>{int(row['surface_m2'])} m² au sol · groupe de {int(row['taille_hameau'])} bât.</small><hr>
         <a href='https://www.google.com/maps/search/?api=1&query={lat},{lon}' target='_blank'>Ouvrir dans Google Maps</a><br>
         <a href='https://waze.com/ul?ll={lat},{lon}&navigate=yes' target='_blank'>Itinéraire Waze</a><br>
         <button type="button" onclick='{haven_action_onclick}' data-haven-action="{highlight_action}" data-haven-id="{idx}" data-city-key="{city_key_html}" style="margin-top:8px;padding:6px 10px;background:#facc15;color:#111827;border:0;border-radius:6px;cursor:pointer;font-weight:bold;width:100%;">{highlight_label}</button><br>
         <button type="button" onclick='{haven_action_onclick}' data-haven-action="hide" data-haven-id="{idx}" data-city-key="{city_key_html}" style="margin-top:6px;padding:6px 10px;background:#15803d;color:white;border:0;border-radius:6px;cursor:pointer;font-weight:bold;width:100%;">Masquer ce Haven</button></div>"""
 
-        if is_highlighted:
-            icon_html = (
-                f'<div class="haven-highlight-marker" style="background:#ffeb3b;'
-                f'border:4px solid #e11d48;border-radius:50%;width:34px;height:34px;'
-                f'color:#111827;font-weight:900;font-size:14px;display:flex;'
-                f'justify-content:center;align-items:center;'
-                f'box-shadow:0 0 0 5px rgba(225,29,72,.72),'
-                f'0 0 24px 10px rgba(255,235,59,.95);">{i+1}</div>'
-            )
-            marker_size = (42, 42)
-            marker_anchor = (21, 21)
-        else:
-            icon_html = (
-                f'<div style="background-color:red;border:2px solid white;'
-                f'border-radius:50%;width:22px;height:22px;color:white;'
-                f'font-weight:bold;font-size:10px;display:flex;'
-                f'justify-content:center;align-items:center;">{i+1}</div>'
-            )
-            marker_size = (26, 26)
-            marker_anchor = (13, 13)
+        # Coin nord-est de l'empreinte : le repère reste hors du bâtiment à tout zoom.
+        _, _, east, north = row.geometry.bounds
         folium.Marker(
-            [lat, lon],
+            [north, east],
             popup=folium.Popup(
                 pop_html,
                 max_width=200,
                 show=str(idx) == reopen_haven_popup,
             ),
             icon=folium.DivIcon(
-                html=icon_html,
-                icon_size=marker_size,
-                icon_anchor=marker_anchor,
+                html=haven_icon_html(i + 1, row["type_bati"], row["en_ruine"], is_highlighted),
+                icon_size=(60, 60),
+                icon_anchor=(0, 60),
+                popup_anchor=(43, -58),
             ),
             zIndexOffset=1000 if is_highlighted else 0,
         ).add_to(result_layer)
@@ -1421,7 +1555,6 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
             city_hidden_ids = st.session_state.hidden_havens.setdefault(city_key, set())
             if hidden_id not in city_hidden_ids:
                 city_hidden_ids.add(hidden_id)
-                persist_hidden_havens()
                 st.rerun(scope="fragment")
 
     for action_prefix, should_highlight in (
@@ -1496,8 +1629,6 @@ st.markdown("""
     .haven-gallery.count-2 figure, .haven-gallery.count-3 figure:not(:first-child) { grid-column: span 2; }
     .haven-gallery.count-4 figure:last-child { grid-column: span 2; }
     .haven-gallery img { width: 100%; height: 100%; object-fit: cover; }
-    .haven-credits { font-size: 0.75rem; opacity: 0.6; margin-top: 0.8rem; }
-    .haven-credits summary { cursor: pointer; }
     .haven-steps {
         display: grid;
         grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1676,7 +1807,7 @@ def render_header(compact):
 
 
 def render_welcome():
-    photos = render_photo_gallery()
+    render_photo_gallery()
     st.markdown(
         '<div class="haven-steps">'
         '<div><strong>Choisissez une commune</strong><span>Tapez ses premières lettres '
@@ -1691,7 +1822,6 @@ def render_welcome():
         'environnement restent à vérifier.</div>',
         unsafe_allow_html=True,
     )
-    render_photo_credits(photos)
 
 
 # --- BARRE LATÉRALE ---
@@ -1757,6 +1887,18 @@ with search_panel:
             13,
             key="taille_groupe_max",
         )
+        surface_range = st.slider(
+            "Surface au sol du bâtiment (m²)",
+            0,
+            MAX_SURFACE_M2,
+            step=10,
+            key="surface_range",
+            help=(
+                "Choisit les bâtiments signalés sur la carte. Les autres comptent "
+                "toujours comme voisins. Des bâtiments accolés forment une seule surface."
+            ),
+        )
+        st.caption("500 = 500 m² et plus. Tous les bâtiments comptent comme voisins.")
 
 show_welcome = not (
     lancer_scan
@@ -1771,11 +1913,10 @@ if show_welcome:
 
 # --- TÉLÉCHARGEMENT DES DONNÉES ---
 scan_from_suggestion = st.session_state.pop("scan_requested_for_app", False)
-filter_settings = (dist_route_val, rayon_iso_val, taille_groupe_max)
+filter_settings = (dist_route_val, rayon_iso_val, taille_groupe_max, surface_range)
 # Les boutons viennent d'être traités : on relit la commune retenue.
 commune_in = st.session_state.selected_commune
 department_code = st.session_state.selected_department
-scan_communes = None
 if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
     if not commune_in:
         st.error(
@@ -1783,221 +1924,87 @@ if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
             or "Saisissez d'abord le nom d'une commune."
         )
     else:
-        if lancer_scan_voisins:
-            neighbor_city_key = (
-                f"{commune_in.strip().casefold()}|"
-                f"{department_code.strip().upper()}|communes-limitrophes"
-            )
-            cached_neighbor_scan = get_cached_scan(neighbor_city_key)
-            if cached_neighbor_scan is not None:
-                scan_communes = [
-                    {
-                        "name": commune_in.strip(),
-                        "department_code": department_code.strip().upper(),
-                    }
-                ]
-            else:
-                try:
-                    with st.status(
-                        "Recherche des communes limitrophes...",
-                        expanded=True,
-                    ) as status:
-                        scan_communes = fetch_touching_communes(
-                            commune_in,
-                            department_code,
-                            status,
-                        )
-                except (
-                    requests.exceptions.RequestException,
-                    RuntimeError,
-                    ValueError,
-                ) as exc:
-                    st.error(
-                        "Impossible de trouver les communes limitrophes : "
-                        f"{exc}"
-                    )
-                    scan_communes = []
-        else:
-            scan_communes = [
-                {
-                    "name": commune_in.strip(),
-                    "department_code": department_code.strip().upper(),
-                }
-            ]
-
-if scan_communes:
-        history_entry = (
-            commune_in.strip(),
-            department_code.strip().upper(),
-        )
-        st.session_state.search_history = [
-            history_entry,
-            *(
-                previous
-                for previous in st.session_state.search_history
-                if previous != history_entry
-            ),
-        ][:10]
-        st.session_state.selected_commune = commune_in.strip()
-        city_key = f"{commune_in.strip().casefold()}|{department_code.strip().upper()}"
+        commune_name = commune_in.strip()
+        department = department_code.strip().upper()
+        city_key = f"{commune_in.strip().casefold()}|{department}"
         if lancer_scan_voisins:
             city_key = f"{city_key}|communes-limitrophes"
 
-        st.session_state.last_city = city_key
         cached_scan = get_cached_scan(city_key)
-        if cached_scan is not None:
-            st.session_state.scan_data = cached_scan["scan_data"]
-            st.session_state.last_commune_boundary = cached_scan["boundary"]
-            st.session_state.map_center = cached_scan.get(
-                "map_center",
-                cached_scan["scan_data"]["commune_center"],
-            )
-            has_cached_result = cached_scan["filter_settings"] == filter_settings
-            st.session_state.scan_filter_settings = (
-                filter_settings if has_cached_result else None
-            )
-            st.session_state.last_res = (
-                cached_scan["last_res"] if has_cached_result else None
-            )
-            st.session_state.scan_stats = (
-                cached_scan["scan_stats"] if has_cached_result else None
-            )
-            st.info("Résultats et données rechargés depuis la mémoire.")
-        else:
-            st.session_state.scan_data = None
-            st.session_state.scan_filter_settings = None
-            st.session_state.scan_stats = None
-            st.session_state.last_res = None
-            st.session_state.last_commune_boundary = None
-            st.session_state.map_center = None
-
+        from_cache = cached_scan is not None
+        neighbor_lookup_failed = False
+        if cached_scan is None:
             try:
                 with st.status("Recherche en cours...", expanded=True) as status:
-                    download_tasks = []
-                    commune_zones = []
-                    commune_boundaries = []
-                    commune_center = None
-                    for index, commune in enumerate(scan_communes, start=1):
-                        status.update(
-                            label=(
-                                f"Commune {index}/{len(scan_communes)} : "
-                                f"{commune['name']}"
-                            )
-                        )
-                        st.write(
-                            f"{index}/{len(scan_communes)} - "
-                            f"Localisation de {commune['name']}..."
-                        )
-                        if lancer_scan_voisins:
-                            boundary_wgs84 = commune["boundary"]
-                        else:
-                            _, boundary_wgs84 = fetch_selected_commune(
-                                commune["name"],
-                                commune["department_code"],
+                    with commune_scan_lock(city_key, status):
+                        # Une autre session a pu remplir le cache pendant l'attente.
+                        cached_scan = get_cached_scan(city_key)
+                        from_cache = cached_scan is not None
+                        if cached_scan is None:
+                            cached_scan = download_scan(
+                                commune_name,
+                                department,
+                                lancer_scan_voisins,
                                 status,
                             )
-                        union_zone = (
-                            gpd.GeoSeries([boundary_wgs84], crs=4326)
-                            .to_crs(epsg=2154)
-                            .union_all()
-                        )
-                        commune_zones.append(union_zone)
-                        commune_boundaries.append(boundary_wgs84)
-                        if commune_center is None:
-                            boundary_center = boundary_wgs84.centroid
-                            commune_center = [
-                                boundary_center.y,
-                                boundary_center.x,
-                            ]
-
-                        bbox_m = union_zone.buffer(
-                            SEARCH_BORDER_BUFFER_M + MAX_ISOLATION_RADIUS_M
-                        )
-                        bbox_wgs84 = (
-                            gpd.GeoSeries([bbox_m], crs=2154)
-                            .to_crs(epsg=4326)
-                            .iloc[0]
-                        )
-
-                        for type_name, layer_label, fields in (
-                            ("BDTOPO_V3:batiment", "Bâtiments", "geometrie"),
-                            ("BDTOPO_V3:troncon_de_route", "Voies", "geometrie,nature"),
-                        ):
-                            download_tasks.append(
-                                lambda task_status, bbox=bbox_wgs84, kind=type_name,
-                                name=f"{layer_label} ({commune['name']})", fields=fields:
-                                fetch_ign_layer(
-                                    bbox, kind, name, task_status, property_names=fields
-                                )
-                            )
-
-                    st.write("Téléchargement des données IGN (bâtiments et voies)...")
-                    layers = run_parallel(download_tasks, status)
-                    bat_layers = layers[0::2]
-                    route_layers = layers[1::2]
-
-                    union_zone = gpd.GeoSeries(
-                        commune_zones,
-                        crs=2154,
-                    ).union_all()
-                    boundary_wgs84 = gpd.GeoSeries(
-                        commune_boundaries,
-                        crs=4326,
-                    ).union_all()
-                    st.session_state.last_commune_boundary = (
-                        boundary_wgs84.__geo_interface__
-                    )
-                    st.session_state.map_center = commune_center
-                    st.session_state.scan_data = {
-                        "bat_raw": drop_duplicate_features(
-                            gpd.GeoDataFrame(
-                                pd.concat(bat_layers, ignore_index=True),
-                                crs="EPSG:4326",
-                            )
-                        ),
-                        "routes_raw": drop_duplicate_features(
-                            gpd.GeoDataFrame(
-                                pd.concat(route_layers, ignore_index=True),
-                                crs="EPSG:4326",
-                            )
-                        ),
-                        "union_zone": union_zone,
-                        "commune_center": commune_center,
-                    }
-                    st.session_state.scan_cache[city_key] = {
-                        "scan_data": st.session_state.scan_data,
-                        "boundary": st.session_state.last_commune_boundary,
-                        "map_center": commune_center,
-                        "filter_settings": None,
-                        "last_res": None,
-                        "scan_stats": None,
-                    }
-                    save_persistent_scan_cache(
-                        city_key,
-                        st.session_state.scan_cache[city_key],
-                    )
+                            st.session_state.scan_cache[city_key] = cached_scan
+                            save_persistent_scan_cache(city_key, cached_scan)
                     status.update(
-                        label="Données téléchargées !",
+                        label="Données prêtes !",
                         state="complete",
                         expanded=False,
                     )
+            except NeighborLookupError as exc:
+                neighbor_lookup_failed = True
+                st.error(f"Impossible de trouver les communes limitrophes : {exc}")
             except Exception as e:
                 st.error(f"Erreur lors de l'exécution : {str(e)}")
 
-        if st.session_state.scan_data is not None:
-            st.session_state.active_scan_state = {
-                "city_key": city_key,
-                "commune_name": commune_in.strip(),
-                "department_code": department_code.strip().upper(),
-                "filter_settings": list(filter_settings),
-                "search_history": st.session_state.search_history,
-                "hidden_havens": serialize_hidden_havens(),
-            }
-            save_persistent_active_state(st.session_state.active_scan_state)
+        if not neighbor_lookup_failed:
+            history_entry = (commune_name, department)
+            st.session_state.search_history = [
+                history_entry,
+                *(
+                    previous
+                    for previous in st.session_state.search_history
+                    if previous != history_entry
+                ),
+            ][:10]
+            st.session_state.selected_commune = commune_name
+            st.session_state.last_city = city_key
 
-            for cached_city_key, cached_city in st.session_state.scan_cache.items():
-                if not persistent_scan_path(cached_city_key).exists():
-                    save_persistent_scan_cache(cached_city_key, cached_city)
+            if cached_scan is not None:
+                st.session_state.scan_data = cached_scan["scan_data"]
+                st.session_state.last_commune_boundary = cached_scan["boundary"]
+                st.session_state.map_center = cached_scan["map_center"]
+                has_cached_result = cached_scan["filter_settings"] == filter_settings
+                st.session_state.scan_filter_settings = (
+                    filter_settings if has_cached_result else None
+                )
+                st.session_state.last_res = (
+                    cached_scan["last_res"] if has_cached_result else None
+                )
+                st.session_state.scan_stats = (
+                    cached_scan["scan_stats"] if has_cached_result else None
+                )
+                if from_cache:
+                    st.info("Données rechargées depuis le cache.")
+            else:
+                st.session_state.scan_data = None
+                st.session_state.scan_filter_settings = None
+                st.session_state.scan_stats = None
+                st.session_state.last_res = None
+                st.session_state.last_commune_boundary = None
+                st.session_state.map_center = None
+
+            if st.session_state.scan_data is not None:
+                st.session_state.active_scan_state = {
+                    "city_key": city_key,
+                    "commune_name": commune_name,
+                    "department_code": department,
+                    "filter_settings": list(filter_settings),
+                    "search_history": st.session_state.search_history,
+                }
 
 # --- FILTRAGE DES DONNÉES ---
 scan_stats = st.session_state.scan_stats
@@ -2011,7 +2018,10 @@ if st.session_state.scan_data is not None:
                 if prepared_entry is None or prepared_entry[0] is not scan_data:
                     prepared_entry = (
                         scan_data,
-                        prepare_footprints(scan_data["bat_raw"], scan_data["routes_raw"]),
+                        annotate_footprints(
+                            prepare_footprints(scan_data["bat_raw"], scan_data["routes_raw"]),
+                            scan_data["bat_raw"],
+                        ),
                     )
                     st.session_state.prepared_scan = prepared_entry
                 results, scan_stats = filter_scan_data(
@@ -2021,6 +2031,7 @@ if st.session_state.scan_data is not None:
                     rayon_iso_val,
                     taille_groupe_max,
                 )
+                results, scan_stats = filter_by_surface(results, scan_stats, surface_range)
             st.session_state.last_res = results
             st.session_state.scan_stats = scan_stats
             st.session_state.scan_filter_settings = filter_settings
@@ -2035,7 +2046,6 @@ if st.session_state.scan_data is not None:
                 cached_scan["last_res"] = results
                 cached_scan["scan_stats"] = scan_stats
                 cached_scan["map_center"] = st.session_state.map_center
-                save_persistent_results(st.session_state.last_city, cached_scan)
             if st.session_state.active_scan_state is not None:
                 st.session_state.active_scan_state["filter_settings"] = list(
                     filter_settings
@@ -2043,7 +2053,6 @@ if st.session_state.scan_data is not None:
                 st.session_state.active_scan_state["search_history"] = (
                     st.session_state.search_history
                 )
-                save_persistent_active_state(st.session_state.active_scan_state)
         except Exception as e:
             st.error(f"Erreur lors du filtrage : {str(e)}")
             st.session_state.last_res = gpd.GeoDataFrame()
@@ -2067,7 +2076,7 @@ if st.session_state.last_res is not None:
             st.session_state.last_city,
         )
         if not res.empty:
-            csv = res[['taille_hameau', 'd_route']].assign(lat=res.geometry.centroid.y, lon=res.geometry.centroid.x).to_csv(index=False)
+            csv = res[['type_bati', 'en_ruine', 'surface_m2', 'taille_hameau', 'd_route']].assign(lat=res.geometry.centroid.y, lon=res.geometry.centroid.x).to_csv(index=False)
             st.download_button("Télécharger la liste (CSV)", csv, "haven_radar.csv", "text/csv")
     elif commune_boundary is None:
         st.warning("Aucun Haven avec ces critères sur cette commune. Essayez le profil « Moins isolé ».")
