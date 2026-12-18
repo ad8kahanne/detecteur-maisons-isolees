@@ -108,30 +108,38 @@ MOBILE_PAGE_HELPERS_JS = """
     var doc, win;
     try { win = window.parent; doc = win.document; } catch (error) { return; }
 
-    function scrollToTop() {
-        ['[data-testid="stMain"]', "section.main", '[data-testid="stAppViewContainer"]']
-            .forEach(function(selector) {
-                var element = doc.querySelector(selector);
-                if (element && element.scrollTo) {
-                    element.scrollTo({top: 0, behavior: "smooth"});
-                }
-            });
-        win.scrollTo({top: 0, behavior: "smooth"});
-    }
+    // Le code du bouton est injecté dans la PAGE (pas dans cette mini-fenêtre, qui est
+    // détruite à chaque rafraîchissement) : le bouton reste donc utilisable à chaque fois.
+    var oldScript = doc.getElementById("haven-top-script");
+    if (oldScript) { oldScript.remove(); }
+    var pageScript = doc.createElement("script");
+    pageScript.id = "haven-top-script";
+    pageScript.textContent =
+        "window.havenScrollTop = function() {"
+        + "var selectors = [\\"[data-testid='stMain']\\", 'section.main',"
+        + " \\"[data-testid='stAppViewContainer']\\"];"
+        + "selectors.forEach(function(selector) {"
+        + "var element = document.querySelector(selector);"
+        + "if (element && element.scrollTo) {"
+        + "element.scrollTo({top: 0, behavior: 'smooth'}); }"
+        + "});"
+        + "window.scrollTo({top: 0, behavior: 'smooth'});"
+        + "};";
+    doc.head.appendChild(pageScript);
 
-    if (!doc.getElementById("haven-top-fab")) {
-        var button = doc.createElement("button");
-        button.id = "haven-top-fab";
-        button.type = "button";
-        button.textContent = "\\u2191 Recherche";
-        button.style.cssText =
-            "position:fixed;left:14px;bottom:18px;z-index:2147483000;"
-            + "padding:12px 18px;border:0;border-radius:24px;background:#d32f2f;"
-            + "color:#fff;font:700 15px Arial,sans-serif;"
-            + "box-shadow:0 3px 12px rgba(0,0,0,.45);";
-        button.addEventListener("click", scrollToTop);
-        doc.body.appendChild(button);
-    }
+    var oldButton = doc.getElementById("haven-top-fab");
+    if (oldButton) { oldButton.remove(); }
+    var button = doc.createElement("button");
+    button.id = "haven-top-fab";
+    button.type = "button";
+    button.textContent = "\\u2191 Remonter";
+    button.setAttribute("onclick", "window.havenScrollTop()");
+    button.style.cssText =
+        "position:fixed;left:14px;bottom:18px;z-index:2147483000;"
+        + "padding:12px 18px;border:0;border-radius:24px;background:#d32f2f;"
+        + "color:#fff;font:700 15px Arial,sans-serif;"
+        + "box-shadow:0 3px 12px rgba(0,0,0,.45);";
+    doc.body.appendChild(button);
 
     __SCROLL_TO_MAP__
 })();
@@ -2293,21 +2301,39 @@ if st.session_state.last_res is not None:
                 st.session_state.last_city,
             )
             if IS_MOBILE:
-                # Bouton flottant « ↑ Recherche » ; après une nouvelle recherche, la page
+                # Bouton flottant « ↑ Remonter » ; après une nouvelle recherche, la page
                 # défile d'elle-même jusqu'à la carte. Le commentaire horodaté force
                 # l'exécution du script à chaque nouvelle recherche.
                 scroll_script = ""
                 if st.session_state.pop("scroll_to_map", False):
+                    # On attend que la carte existe vraiment, on la centre à l'écran pour
+                    # qu'elle soit entièrement visible, puis on corrige deux fois : la
+                    # page se réorganise encore un peu juste après le chargement.
                     scroll_script = (
                         f"/* {time.time()} */"
                         "var tries = 0;"
+                        "function findMapFrame() {"
+                        'var frames = doc.querySelectorAll("iframe");'
+                        "for (var i = 0; i < frames.length; i++) {"
+                        'var label = (frames[i].title || "") + (frames[i].src || "");'
+                        'if (label.indexOf("folium") !== -1) { return frames[i]; }'
+                        "}"
+                        "return null;"
+                        "}"
+                        "function showMap() {"
+                        'var target = findMapFrame() || doc.querySelector(".haven-map-anchor");'
+                        "if (!target) { return; }"
+                        "var fits = target.getBoundingClientRect().height < win.innerHeight - 90;"
+                        'target.scrollIntoView({behavior: "smooth", block: fits ? "center" : "start"});'
+                        "}"
                         "var timer = setInterval(function() {"
                         "tries += 1;"
-                        'var target = doc.querySelector(".haven-map-anchor");'
-                        "if (target) {"
+                        "if (findMapFrame() || tries > 30) {"
                         "clearInterval(timer);"
-                        'target.scrollIntoView({behavior: "smooth", block: "start"});'
-                        "} else if (tries > 40) { clearInterval(timer); }"
+                        "showMap();"
+                        "setTimeout(showMap, 900);"
+                        "setTimeout(showMap, 2200);"
+                        "}"
                         "}, 150);"
                     )
                 components.html(
