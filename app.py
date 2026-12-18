@@ -98,7 +98,7 @@ PERSISTENT_SCAN_CACHE_DIR = Path(__file__).resolve().parent / "cache" / "scans"
 SCAN_CACHE_VERSION = 3
 SCAN_CACHE_MAX_AGE_S = 7 * 24 * 3600
 SCAN_CACHE_MAX_TOTAL_MB = 500
-MAP_BASE_VERSION = 3  # À incrémenter quand la carte de base change (invalide celle en session).
+MAP_BASE_VERSION = 4  # À incrémenter quand la carte de base change (invalide celle en session).
 
 # Bouton flottant (dans la page, hors de la carte) pour remonter à la recherche,
 # et défilement automatique vers la carte quand une recherche vient de finir.
@@ -125,7 +125,7 @@ MOBILE_PAGE_HELPERS_JS = """
         button.type = "button";
         button.textContent = "\\u2191 Recherche";
         button.style.cssText =
-            "position:fixed;right:14px;bottom:18px;z-index:2147483000;"
+            "position:fixed;left:14px;bottom:18px;z-index:2147483000;"
             + "padding:12px 18px;border:0;border-radius:24px;background:#d32f2f;"
             + "color:#fff;font:700 15px Arial,sans-serif;"
             + "box-shadow:0 3px 12px rgba(0,0,0,.45);";
@@ -1548,7 +1548,7 @@ def build_haven_base_map(commune_boundary, commune_center):
                 }, {passive: true});
 
                 var LockControl = L.Control.extend({
-                    options: {position: "bottomleft"},
+                    options: {position: "bottomright"},
                     onAdd: function() {
                         L.DomEvent.disableClickPropagation(control);
                         control.addEventListener("click", function() {
@@ -1775,6 +1775,18 @@ st.markdown("""
     .haven-steps strong::before { content: counter(step) ". "; color: #d32f2f; }
     .haven-steps span { opacity: 0.8; font-size: 0.94rem; line-height: 1.5; }
     .haven-note { font-size: 0.85rem; opacity: 0.7; margin-top: 0.6rem; }
+    /* Barre de chargement : l'animation tourne côté navigateur, donc reste fluide
+       même quand le serveur est occupé à télécharger les données. */
+    .haven-progress-label { font-size: 0.85rem; font-weight: 600; color: #15803d; margin: 0.1rem 0 0.25rem; }
+    .haven-progress { height: 10px; border-radius: 6px; background: #d1fae5; overflow: hidden; margin-bottom: 0.2rem; }
+    .haven-progress > div {
+        height: 100%;
+        width: 2%;
+        border-radius: 6px;
+        background: linear-gradient(90deg, #15803d, #22c55e);
+        animation: haven-progress-fill 60s cubic-bezier(0.15, 0.55, 0.3, 1) forwards;
+    }
+    @keyframes haven-progress-fill { from { width: 2%; } to { width: 94%; } }
     @media (max-width: 760px) {
         .block-container { padding: 2.6rem 0.8rem 2rem; }
         .haven-hero, .haven-steps { grid-template-columns: minmax(0, 1fr); }
@@ -2002,6 +2014,8 @@ with search_panel:
         st.caption(
             f"Commune sélectionnée : {commune_in}" + (f" ({department})" if department else "")
         )
+    # Téléphone : barre de chargement verte, juste sous la commune sélectionnée.
+    progress_slot = st.empty()
     lancer_scan = st.button(
         "Lancer la recherche",
         width="stretch",
@@ -2098,6 +2112,21 @@ filter_settings = (dist_route_val, rayon_iso_val, taille_groupe_max, surface_ran
 # Les boutons viennent d'être traités : on relit la commune retenue.
 commune_in = st.session_state.selected_commune
 department_code = st.session_state.selected_department
+progress_shown = False
+
+
+def show_progress(label):
+    """Téléphone : barre verte sous la commune sélectionnée (animée par le navigateur)."""
+    global progress_shown
+    if IS_MOBILE and not progress_shown:
+        progress_slot.markdown(
+            f'<div class="haven-progress-label">{html.escape(label)}</div>'
+            '<div class="haven-progress"><div></div></div>',
+            unsafe_allow_html=True,
+        )
+        progress_shown = True
+
+
 if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
     if not commune_in:
         messages_slot.error(
@@ -2105,6 +2134,7 @@ if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
             or "Saisissez d'abord le nom d'une commune."
         )
     else:
+        show_progress("Recherche en cours...")
         commune_name = commune_in.strip()
         department = department_code.strip().upper()
         city_key = f"{commune_in.strip().casefold()}|{department}"
@@ -2192,6 +2222,7 @@ if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
 scan_stats = st.session_state.scan_stats
 if st.session_state.scan_data is not None:
     if filter_settings != st.session_state.scan_filter_settings:
+        show_progress("Mise à jour des résultats...")
         try:
             center_on_results = st.session_state.scan_filter_settings is None
             with messages_slot, st.spinner("Mise à jour des résultats selon les filtres..."):
@@ -2240,6 +2271,9 @@ if st.session_state.scan_data is not None:
             st.session_state.last_res = gpd.GeoDataFrame()
             st.session_state.scan_stats = None
     scan_stats = st.session_state.scan_stats
+
+if progress_shown:
+    progress_slot.empty()
 
 if scan_stats and not IS_MOBILE:
     with messages_slot.expander("Détail du filtrage du scan"):
