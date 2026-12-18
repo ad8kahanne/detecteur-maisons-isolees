@@ -21,6 +21,7 @@ import geopandas as gpd
 import pandas as pd
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 from streamlit_folium import st_folium
 import numpy as np
 from folium.plugins import MeasureControl
@@ -97,6 +98,45 @@ PERSISTENT_SCAN_CACHE_DIR = Path(__file__).resolve().parent / "cache" / "scans"
 SCAN_CACHE_VERSION = 3
 SCAN_CACHE_MAX_AGE_S = 7 * 24 * 3600
 SCAN_CACHE_MAX_TOTAL_MB = 500
+MAP_BASE_VERSION = 3  # À incrémenter quand la carte de base change (invalide celle en session).
+
+# Bouton flottant (dans la page, hors de la carte) pour remonter à la recherche,
+# et défilement automatique vers la carte quand une recherche vient de finir.
+MOBILE_PAGE_HELPERS_JS = """
+<script>
+(function() {
+    var doc, win;
+    try { win = window.parent; doc = win.document; } catch (error) { return; }
+
+    function scrollToTop() {
+        ['[data-testid="stMain"]', "section.main", '[data-testid="stAppViewContainer"]']
+            .forEach(function(selector) {
+                var element = doc.querySelector(selector);
+                if (element && element.scrollTo) {
+                    element.scrollTo({top: 0, behavior: "smooth"});
+                }
+            });
+        win.scrollTo({top: 0, behavior: "smooth"});
+    }
+
+    if (!doc.getElementById("haven-top-fab")) {
+        var button = doc.createElement("button");
+        button.id = "haven-top-fab";
+        button.type = "button";
+        button.textContent = "\\u2191 Recherche";
+        button.style.cssText =
+            "position:fixed;right:14px;bottom:18px;z-index:2147483000;"
+            + "padding:12px 18px;border:0;border-radius:24px;background:#d32f2f;"
+            + "color:#fff;font:700 15px Arial,sans-serif;"
+            + "box-shadow:0 3px 12px rgba(0,0,0,.45);";
+        button.addEventListener("click", scrollToTop);
+        doc.body.appendChild(button);
+    }
+
+    __SCROLL_TO_MAP__
+})();
+</script>
+"""
 
 
 class NeighborLookupError(RuntimeError):
@@ -1450,9 +1490,9 @@ def build_haven_base_map(commune_boundary, commune_center):
     map_widget.add_child(haven_marker_style)
 
     if IS_MOBILE:
-        # Sur téléphone, la carte ne doit jamais piéger le défilement de la page :
-        # un doigt = la page défile ; deux doigts = on déplace / zoome la carte.
-        # Un bouton flottant permet aussi de remonter directement à la recherche.
+        # Sur téléphone, la carte est VERROUILLÉE par défaut : le doigt fait défiler la
+        # page. Un bouton vert « Déplacer la carte » la déverrouille, puis « Terminé »
+        # la reverrouille.
         mobile_map_helpers = MacroElement()
         mobile_map_helpers._template = Template(
             """
@@ -1460,10 +1500,10 @@ def build_haven_base_map(commune_boundary, commune_center):
             (function() {
                 var map = {{ this._parent.get_name() }};
                 var container = map.getContainer();
-                map.dragging.disable();
 
                 var hint = document.createElement("div");
-                hint.textContent = "Deux doigts pour déplacer la carte";
+                hint.textContent =
+                    "Pour d\\u00e9placer la carte, touchez le bouton vert";
                 hint.style.cssText =
                     "position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);"
                     + "z-index:1000;padding:10px 16px;border-radius:8px;"
@@ -1472,46 +1512,54 @@ def build_haven_base_map(commune_boundary, commune_center):
                     + "transition:opacity .25s;max-width:80%;";
                 container.appendChild(hint);
 
+                var control = L.DomUtil.create("div", "haven-lock-button");
+                control.setAttribute("role", "button");
+                control.style.cssText =
+                    "padding:11px 16px;border-radius:22px;color:#fff;"
+                    + "font:700 15px Arial,sans-serif;"
+                    + "box-shadow:0 2px 8px rgba(0,0,0,.5);cursor:pointer;";
+
+                var unlocked = false;
+                function applyState() {
+                    if (unlocked) {
+                        map.dragging.enable();
+                        container.style.touchAction = "none";
+                        control.textContent = "\\u2714 Termin\\u00e9";
+                        control.style.background = "#d32f2f";
+                    } else {
+                        map.dragging.disable();
+                        container.style.touchAction = "pan-x pan-y";
+                        control.textContent = "\\u270B D\\u00e9placer la carte";
+                        control.style.background = "#15803d";
+                    }
+                }
+                applyState();
+
                 var hideTimer = null;
                 container.addEventListener("touchmove", function(event) {
-                    if (event.touches.length === 1) {
-                        hint.style.opacity = "1";
-                        clearTimeout(hideTimer);
-                        hideTimer = setTimeout(function() {
-                            hint.style.opacity = "0";
-                        }, 1200);
-                    } else {
-                        hint.style.opacity = "0";
+                    if (unlocked || event.touches.length !== 1) {
+                        return;
                     }
+                    hint.style.opacity = "1";
+                    clearTimeout(hideTimer);
+                    hideTimer = setTimeout(function() {
+                        hint.style.opacity = "0";
+                    }, 1500);
                 }, {passive: true});
 
-                var TopControl = L.Control.extend({
+                var LockControl = L.Control.extend({
                     options: {position: "bottomleft"},
                     onAdd: function() {
-                        var button = L.DomUtil.create("a", "haven-top-button");
-                        button.href = "#";
-                        button.textContent = "\\u2191 Recherche";
-                        button.style.cssText =
-                            "display:block;padding:10px 14px;border-radius:20px;"
-                            + "background:#d32f2f;color:#fff;font:700 14px Arial;"
-                            + "text-decoration:none;box-shadow:0 2px 8px rgba(0,0,0,.5);";
-                        L.DomEvent.disableClickPropagation(button);
-                        button.addEventListener("click", function(event) {
-                            event.preventDefault();
-                            try {
-                                var doc = window.parent.document;
-                                var main = doc.querySelector('[data-testid="stMain"]')
-                                    || doc.querySelector("section.main");
-                                if (main) {
-                                    main.scrollTo({top: 0, behavior: "smooth"});
-                                }
-                                window.parent.scrollTo({top: 0, behavior: "smooth"});
-                            } catch (error) {}
+                        L.DomEvent.disableClickPropagation(control);
+                        control.addEventListener("click", function() {
+                            unlocked = !unlocked;
+                            hint.style.opacity = "0";
+                            applyState();
                         });
-                        return button;
+                        return control;
                     }
                 });
-                new TopControl().addTo(map);
+                new LockControl().addTo(map);
             })();
             {% endmacro %}
             """
@@ -1526,7 +1574,12 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
     highlighted_haven_ids = st.session_state.highlighted_havens.get(city_key, set())
     visible_res = res.loc[~res.index.isin(hidden_haven_ids)]
 
-    if not res.empty:
+    # Repère pour le défilement automatique vers la carte (téléphone).
+    st.markdown(
+        '<div class="haven-map-anchor" style="scroll-margin-top:60px;height:1px;"></div>',
+        unsafe_allow_html=True,
+    )
+    if not res.empty and not IS_MOBILE:
         st.success(
             f"{len(res)} lieux isolés (Havens) détectés, "
             f"dont {len(visible_res)} visibles sur la carte."
@@ -1534,7 +1587,7 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
     if res.empty:
         st.warning("Aucun Haven avec ces critères sur cette commune. Essayez le profil « Moins isolé » ou élargissez la surface.")
     if IS_MOBILE:
-        st.caption("Touchez un point pour l'itinéraire. Deux doigts pour déplacer la carte.")
+        st.caption("Touchez un point pour l'itinéraire. Bouton vert : déplacer la carte.")
     else:
         st.caption("Cliquez sur un point de la carte pour obtenir l'itinéraire, le mettre en surbrillance ou le masquer.")
         st.caption(
@@ -1550,7 +1603,13 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
         st.session_state.hidden_havens[city_key] = set()
         st.rerun(scope="fragment")
 
-    map_base_key = (city_key, tuple(commune_center), id(commune_boundary))
+    map_base_key = (
+        city_key,
+        tuple(commune_center),
+        id(commune_boundary),
+        IS_MOBILE,
+        MAP_BASE_VERSION,
+    )
     if st.session_state.get("haven_map_base_key") != map_base_key:
         st.session_state.haven_map_base = build_haven_base_map(
             commune_boundary,
@@ -1719,15 +1778,13 @@ st.markdown("""
     @media (max-width: 760px) {
         .block-container { padding: 2.6rem 0.8rem 2rem; }
         .haven-hero, .haven-steps { grid-template-columns: minmax(0, 1fr); }
-        .haven-hero-text { padding: 1rem 1.1rem; }
-        .haven-hero .haven-brand { margin-bottom: 0.4rem; }
-        .haven-hero .haven-title { font-size: 1.3rem; margin-bottom: 0; }
-        /* Version épurée : on retire le long texte, l'illustration et les explications. */
-        .haven-hero p { display: none; }
-        .haven-hero > svg { display: none; }
-        .haven-hero.compact .haven-hero-text { padding: 0.7rem 1rem; }
+        .haven-hero-text { padding: 1.2rem 1.1rem; }
+        .haven-hero .haven-title { font-size: 1.5rem; margin-bottom: 0.7rem; }
+        .haven-hero p { font-size: 0.95rem; }
+        .haven-hero > svg { min-height: 0; height: 140px; }
+        .haven-hero.compact .haven-hero-text { padding: 0.8rem 1rem; }
         .haven-hero.compact .haven-title { font-size: 1.05rem; }
-        .haven-hero.compact .haven-brand { display: none; }
+        .haven-hero.compact > svg { display: none; }
         .haven-steps, .haven-note { display: none; }
         .haven-gallery { grid-template-columns: minmax(0, 1fr); grid-auto-rows: auto; }
         .haven-gallery figure { height: 160px; }
@@ -2111,7 +2168,7 @@ if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
                 st.session_state.scan_stats = (
                     cached_scan["scan_stats"] if has_cached_result else None
                 )
-                if from_cache:
+                if from_cache and not IS_MOBILE:
                     messages_slot.info("Données rechargées depuis le cache.")
             else:
                 st.session_state.scan_data = None
@@ -2122,6 +2179,7 @@ if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
                 st.session_state.map_center = None
 
             if st.session_state.scan_data is not None:
+                st.session_state.scroll_to_map = True
                 st.session_state.active_scan_state = {
                     "city_key": city_key,
                     "commune_name": commune_name,
@@ -2183,7 +2241,7 @@ if st.session_state.scan_data is not None:
             st.session_state.scan_stats = None
     scan_stats = st.session_state.scan_stats
 
-if scan_stats:
+if scan_stats and not IS_MOBILE:
     with messages_slot.expander("Détail du filtrage du scan"):
         for label, count in scan_stats.items():
             st.write(f"- {label} : {count}")
@@ -2200,5 +2258,27 @@ if st.session_state.last_res is not None:
                 st.session_state.scan_data["commune_center"],
                 st.session_state.last_city,
             )
+            if IS_MOBILE:
+                # Bouton flottant « ↑ Recherche » ; après une nouvelle recherche, la page
+                # défile d'elle-même jusqu'à la carte. Le commentaire horodaté force
+                # l'exécution du script à chaque nouvelle recherche.
+                scroll_script = ""
+                if st.session_state.pop("scroll_to_map", False):
+                    scroll_script = (
+                        f"/* {time.time()} */"
+                        "var tries = 0;"
+                        "var timer = setInterval(function() {"
+                        "tries += 1;"
+                        'var target = doc.querySelector(".haven-map-anchor");'
+                        "if (target) {"
+                        "clearInterval(timer);"
+                        'target.scrollIntoView({behavior: "smooth", block: "start"});'
+                        "} else if (tries > 40) { clearInterval(timer); }"
+                        "}, 150);"
+                    )
+                components.html(
+                    MOBILE_PAGE_HELPERS_JS.replace("__SCROLL_TO_MAP__", scroll_script),
+                    height=0,
+                )
     elif commune_boundary is None:
         map_slot.warning("Aucun Haven avec ces critères sur cette commune. Essayez le profil « Moins isolé ».")
