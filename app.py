@@ -1730,7 +1730,7 @@ st.markdown("""
         color: #fecaca !important;
     }
     div[class*="st-key-search-profile-"] div[data-testid="stButton"] button[data-testid="stBaseButton-secondary"] {
-        min-height: 2.5rem;
+        min-height: 2.2rem;
         height: auto;
         white-space: normal;
         border: 1px solid #15803d;
@@ -1744,7 +1744,7 @@ st.markdown("""
     div[class*="st-key-search-profile-"] button p { color: #ffffff !important; font-weight: 600; }
     div[class*="st-key-search-profile-"] button:focus-visible { outline: 3px solid #86efac; outline-offset: 2px; }
     div[data-testid="stButton"] button[data-testid="stBaseButton-primary"] {
-        min-height: 3rem;
+        min-height: 2.6rem;
         border: 0;
         border-radius: 6px;
         background: #d32f2f;
@@ -1755,6 +1755,28 @@ st.markdown("""
     div[data-testid="stButton"] button[data-testid="stBaseButton-primary"]:focus-visible {
         outline: 3px solid #ff8a80;
         outline-offset: 3px;
+    }
+    /* --- Panneau latéral compact --- */
+    section[data-testid="stSidebar"] div[data-testid="stSidebarHeader"] {
+        height: auto; min-height: 0; padding: 0.6rem 1rem 0;
+    }
+    section[data-testid="stSidebar"] div[data-testid="stSidebarUserContent"] {
+        padding: 0.25rem 1rem 1rem;
+    }
+    section[data-testid="stSidebar"] div[data-testid="stVerticalBlock"] { gap: 0.9rem; }
+    section[data-testid="stSidebar"] h2 {
+        font-size: 1.35rem; padding: 0 0 0.1rem; margin: 0;
+    }
+    section[data-testid="stSidebar"] h3 {
+        font-size: 1.05rem; padding: 0.3rem 0 0; margin: 0;
+    }
+    section[data-testid="stSidebar"] div[data-testid="stCaptionContainer"] { line-height: 1.3; }
+    section[data-testid="stSidebar"] div.st-key-search-profiles div[data-testid="stVerticalBlock"] {
+        gap: 0.3rem;
+    }
+    section[data-testid="stSidebar"] div.st-key-commune-suggestions { margin-top: -0.4rem; }
+    section[data-testid="stSidebar"] div.st-key-commune-suggestions div[data-testid="stVerticalBlock"] {
+        gap: 0.2rem;
     }
     </style>
 """, unsafe_allow_html=True)
@@ -1815,7 +1837,7 @@ def render_welcome():
         '<div><strong>Réglez l\'isolement</strong><span>Distance aux routes, rayon '
         'sans voisins et nombre de maisons acceptées dans un même groupe.</span></div>'
         '<div><strong>Explorez la carte</strong><span>Vue satellite, photos aériennes '
-        'anciennes, itinéraire avec Google Maps ou Waze, export CSV.</span></div>'
+        'anciennes, itinéraire avec Google Maps ou Waze.</span></div>'
         '</div>'
         '<div class="haven-note">Les lieux repérés sont calculés à partir des données '
         'IGN. Ce ne sont pas des annonces : leur disponibilité à la vente et leur '
@@ -1894,11 +1916,10 @@ with search_panel:
             step=10,
             key="surface_range",
             help=(
-                "Choisit les bâtiments signalés sur la carte. Les autres comptent "
-                "toujours comme voisins. Des bâtiments accolés forment une seule surface."
+                "Des bâtiments accolés forment une seule surface. "
+                "500 = 500 m² et +."
             ),
         )
-        st.caption("500 = 500 m² et plus. Tous les bâtiments comptent comme voisins.")
 
 show_welcome = not (
     lancer_scan
@@ -2075,8 +2096,5 @@ if st.session_state.last_res is not None:
             st.session_state.scan_data["commune_center"],
             st.session_state.last_city,
         )
-        if not res.empty:
-            csv = res[['type_bati', 'en_ruine', 'surface_m2', 'taille_hameau', 'd_route']].assign(lat=res.geometry.centroid.y, lon=res.geometry.centroid.x).to_csv(index=False)
-            st.download_button("Télécharger la liste (CSV)", csv, "haven_radar.csv", "text/csv")
     elif commune_boundary is None:
         st.warning("Aucun Haven avec ces critères sur cette commune. Essayez le profil « Moins isolé ».")
