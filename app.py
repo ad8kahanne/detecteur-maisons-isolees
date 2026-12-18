@@ -1469,11 +1469,14 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
         "Maison (rouge), grange ou annexe (brun), usage non précisé (gris). "
         "Contour en pointillés : ruine."
     )
-    if hidden_haven_ids and st.button(
+    # Emplacement toujours présent : le bouton peut apparaître sans déplacer la carte.
+    show_hidden_slot = st.container()
+    if hidden_haven_ids and show_hidden_slot.button(
         "Réafficher tous les Havens",
         key="show-hidden-havens",
     ):
         st.session_state.hidden_havens[city_key] = set()
+        st.rerun(scope="fragment")
 
     map_base_key = (city_key, tuple(commune_center), id(commune_boundary))
     if st.session_state.get("haven_map_base_key") != map_base_key:
@@ -1763,7 +1766,7 @@ st.markdown("""
     section[data-testid="stSidebar"] div[data-testid="stSidebarUserContent"] {
         padding: 0.25rem 1rem 1rem;
     }
-    section[data-testid="stSidebar"] div[data-testid="stVerticalBlock"] { gap: 0.9rem; }
+    section[data-testid="stSidebar"] div[data-testid="stVerticalBlock"] { gap: 1rem; }
     section[data-testid="stSidebar"] h2 {
         font-size: 1.35rem; padding: 0 0 0.1rem; margin: 0;
     }
@@ -1929,8 +1932,14 @@ show_welcome = not (
 )
 with header_slot:
     render_header(compact=not show_welcome)
-if show_welcome:
-    render_welcome()
+# Emplacements fixes : ce qui apparaît ou disparaît avant la carte ne doit jamais
+# déplacer la carte dans la page, sinon elle se recharge (clignotement).
+welcome_slot = st.container()
+messages_slot = st.container()
+map_slot = st.container()
+with welcome_slot:
+    if show_welcome:
+        render_welcome()
 
 # --- TÉLÉCHARGEMENT DES DONNÉES ---
 scan_from_suggestion = st.session_state.pop("scan_requested_for_app", False)
@@ -1940,7 +1949,7 @@ commune_in = st.session_state.selected_commune
 department_code = st.session_state.selected_department
 if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
     if not commune_in:
-        st.error(
+        messages_slot.error(
             st.session_state.get("commune_error")
             or "Saisissez d'abord le nom d'une commune."
         )
@@ -1956,7 +1965,7 @@ if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
         neighbor_lookup_failed = False
         if cached_scan is None:
             try:
-                with st.status("Recherche en cours...", expanded=True) as status:
+                with messages_slot.status("Recherche en cours...", expanded=True) as status:
                     with commune_scan_lock(city_key, status):
                         # Une autre session a pu remplir le cache pendant l'attente.
                         cached_scan = get_cached_scan(city_key)
@@ -1977,9 +1986,9 @@ if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
                     )
             except NeighborLookupError as exc:
                 neighbor_lookup_failed = True
-                st.error(f"Impossible de trouver les communes limitrophes : {exc}")
+                messages_slot.error(f"Impossible de trouver les communes limitrophes : {exc}")
             except Exception as e:
-                st.error(f"Erreur lors de l'exécution : {str(e)}")
+                messages_slot.error(f"Erreur lors de l'exécution : {str(e)}")
 
         if not neighbor_lookup_failed:
             history_entry = (commune_name, department)
@@ -2009,7 +2018,7 @@ if lancer_scan or scan_from_suggestion or lancer_scan_voisins:
                     cached_scan["scan_stats"] if has_cached_result else None
                 )
                 if from_cache:
-                    st.info("Données rechargées depuis le cache.")
+                    messages_slot.info("Données rechargées depuis le cache.")
             else:
                 st.session_state.scan_data = None
                 st.session_state.scan_filter_settings = None
@@ -2033,7 +2042,7 @@ if st.session_state.scan_data is not None:
     if filter_settings != st.session_state.scan_filter_settings:
         try:
             center_on_results = st.session_state.scan_filter_settings is None
-            with st.spinner("Mise à jour des résultats selon les filtres..."):
+            with messages_slot, st.spinner("Mise à jour des résultats selon les filtres..."):
                 scan_data = st.session_state.scan_data
                 prepared_entry = st.session_state.get("prepared_scan")
                 if prepared_entry is None or prepared_entry[0] is not scan_data:
@@ -2075,13 +2084,13 @@ if st.session_state.scan_data is not None:
                     st.session_state.search_history
                 )
         except Exception as e:
-            st.error(f"Erreur lors du filtrage : {str(e)}")
+            messages_slot.error(f"Erreur lors du filtrage : {str(e)}")
             st.session_state.last_res = gpd.GeoDataFrame()
             st.session_state.scan_stats = None
     scan_stats = st.session_state.scan_stats
 
 if scan_stats:
-    with st.expander("Détail du filtrage du scan"):
+    with messages_slot.expander("Détail du filtrage du scan"):
         for label, count in scan_stats.items():
             st.write(f"- {label} : {count}")
 
@@ -2090,11 +2099,12 @@ if st.session_state.last_res is not None:
     res = st.session_state.last_res
     commune_boundary = st.session_state.last_commune_boundary
     if not res.empty or commune_boundary is not None:
-        display_haven_map(
-            res,
-            commune_boundary,
-            st.session_state.scan_data["commune_center"],
-            st.session_state.last_city,
-        )
+        with map_slot:
+            display_haven_map(
+                res,
+                commune_boundary,
+                st.session_state.scan_data["commune_center"],
+                st.session_state.last_city,
+            )
     elif commune_boundary is None:
-        st.warning("Aucun Haven avec ces critères sur cette commune. Essayez le profil « Moins isolé ».")
+        map_slot.warning("Aucun Haven avec ces critères sur cette commune. Essayez le profil « Moins isolé ».")
