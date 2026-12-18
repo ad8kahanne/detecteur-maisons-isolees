@@ -1448,6 +1448,75 @@ def build_haven_base_map(commune_boundary, commune_center):
         """
     )
     map_widget.add_child(haven_marker_style)
+
+    if IS_MOBILE:
+        # Sur téléphone, la carte ne doit jamais piéger le défilement de la page :
+        # un doigt = la page défile ; deux doigts = on déplace / zoome la carte.
+        # Un bouton flottant permet aussi de remonter directement à la recherche.
+        mobile_map_helpers = MacroElement()
+        mobile_map_helpers._template = Template(
+            """
+            {% macro script(this, kwargs) %}
+            (function() {
+                var map = {{ this._parent.get_name() }};
+                var container = map.getContainer();
+                map.dragging.disable();
+
+                var hint = document.createElement("div");
+                hint.textContent = "Deux doigts pour déplacer la carte";
+                hint.style.cssText =
+                    "position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);"
+                    + "z-index:1000;padding:10px 16px;border-radius:8px;"
+                    + "background:rgba(17,24,39,.85);color:#fff;font:600 14px Arial;"
+                    + "text-align:center;pointer-events:none;opacity:0;"
+                    + "transition:opacity .25s;max-width:80%;";
+                container.appendChild(hint);
+
+                var hideTimer = null;
+                container.addEventListener("touchmove", function(event) {
+                    if (event.touches.length === 1) {
+                        hint.style.opacity = "1";
+                        clearTimeout(hideTimer);
+                        hideTimer = setTimeout(function() {
+                            hint.style.opacity = "0";
+                        }, 1200);
+                    } else {
+                        hint.style.opacity = "0";
+                    }
+                }, {passive: true});
+
+                var TopControl = L.Control.extend({
+                    options: {position: "bottomleft"},
+                    onAdd: function() {
+                        var button = L.DomUtil.create("a", "haven-top-button");
+                        button.href = "#";
+                        button.textContent = "\\u2191 Recherche";
+                        button.style.cssText =
+                            "display:block;padding:10px 14px;border-radius:20px;"
+                            + "background:#d32f2f;color:#fff;font:700 14px Arial;"
+                            + "text-decoration:none;box-shadow:0 2px 8px rgba(0,0,0,.5);";
+                        L.DomEvent.disableClickPropagation(button);
+                        button.addEventListener("click", function(event) {
+                            event.preventDefault();
+                            try {
+                                var doc = window.parent.document;
+                                var main = doc.querySelector('[data-testid="stMain"]')
+                                    || doc.querySelector("section.main");
+                                if (main) {
+                                    main.scrollTo({top: 0, behavior: "smooth"});
+                                }
+                                window.parent.scrollTo({top: 0, behavior: "smooth"});
+                            } catch (error) {}
+                        });
+                        return button;
+                    }
+                });
+                new TopControl().addTo(map);
+            })();
+            {% endmacro %}
+            """
+        )
+        map_widget.add_child(mobile_map_helpers)
     return map_widget
 
 
@@ -1464,11 +1533,14 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
         )
     if res.empty:
         st.warning("Aucun Haven avec ces critères sur cette commune. Essayez le profil « Moins isolé » ou élargissez la surface.")
-    st.caption("Cliquez sur un point de la carte pour obtenir l'itinéraire, le mettre en surbrillance ou le masquer.")
-    st.caption(
-        "Maison (rouge), grange ou annexe (brun), usage non précisé (gris). "
-        "Contour en pointillés : ruine."
-    )
+    if IS_MOBILE:
+        st.caption("Touchez un point pour l'itinéraire. Deux doigts pour déplacer la carte.")
+    else:
+        st.caption("Cliquez sur un point de la carte pour obtenir l'itinéraire, le mettre en surbrillance ou le masquer.")
+        st.caption(
+            "Maison (rouge), grange ou annexe (brun), usage non précisé (gris). "
+            "Contour en pointillés : ruine."
+        )
     # Emplacement toujours présent : le bouton peut apparaître sans déplacer la carte.
     show_hidden_slot = st.container()
     if hidden_haven_ids and show_hidden_slot.button(
@@ -1539,7 +1611,7 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
     map_data = st_folium(
         map_widget,
         width="100%",
-        height=460 if IS_MOBILE else 700,
+        height=400 if IS_MOBILE else 700,
         key="main_map",
         returned_objects=["last_geocoder_result"],
         feature_group_to_add=result_layer,
@@ -1645,24 +1717,35 @@ st.markdown("""
     .haven-steps span { opacity: 0.8; font-size: 0.94rem; line-height: 1.5; }
     .haven-note { font-size: 0.85rem; opacity: 0.7; margin-top: 0.6rem; }
     @media (max-width: 760px) {
-        .block-container { padding: 3rem 0.8rem 2rem; }
+        .block-container { padding: 2.6rem 0.8rem 2rem; }
         .haven-hero, .haven-steps { grid-template-columns: minmax(0, 1fr); }
-        .haven-hero-text { padding: 1.2rem 1.1rem; }
-        .haven-hero .haven-title { font-size: 1.5rem; margin-bottom: 0.7rem; }
-        .haven-hero p { font-size: 0.95rem; }
-        .haven-hero > svg { min-height: 0; height: 140px; }
-        .haven-hero.compact .haven-hero-text { padding: 0.8rem 1rem; }
+        .haven-hero-text { padding: 1rem 1.1rem; }
+        .haven-hero .haven-brand { margin-bottom: 0.4rem; }
+        .haven-hero .haven-title { font-size: 1.3rem; margin-bottom: 0; }
+        /* Version épurée : on retire le long texte, l'illustration et les explications. */
+        .haven-hero p { display: none; }
+        .haven-hero > svg { display: none; }
+        .haven-hero.compact .haven-hero-text { padding: 0.7rem 1rem; }
         .haven-hero.compact .haven-title { font-size: 1.05rem; }
-        .haven-hero.compact > svg { display: none; }
-        .haven-gallery { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-rows: auto; }
-        .haven-gallery figure { height: 130px; }
-        .haven-gallery figure:first-child { grid-row: span 1; height: 210px; }
-        .haven-steps { gap: 0.9rem; }
+        .haven-hero.compact .haven-brand { display: none; }
+        .haven-steps, .haven-note { display: none; }
+        .haven-gallery { grid-template-columns: minmax(0, 1fr); grid-auto-rows: auto; }
+        .haven-gallery figure { height: 160px; }
+        .haven-gallery figure:first-child { grid-column: 1 / -1; grid-row: span 1; height: 160px; }
+        .haven-gallery figure:not(:first-child) { display: none; }
         /* La croix de l'historique reste à côté du nom au lieu de passer dessous. */
         div.st-key-commune-suggestions div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: 0.4rem; }
         div.st-key-commune-suggestions div[data-testid="stColumn"] { min-width: 0 !important; }
         div.st-key-commune-suggestions div[data-testid="stColumn"]:first-child { flex: 1 1 auto !important; }
         div.st-key-commune-suggestions div[data-testid="stColumn"]:last-child { flex: 0 0 3rem !important; }
+        /* Les trois niveaux d'isolement restent sur une seule ligne. */
+        div.st-key-search-profiles div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: 0.3rem; }
+        div.st-key-search-profiles div[data-testid="stColumn"] { min-width: 0 !important; flex: 1 1 0 !important; }
+        div.st-key-search-profiles button p { font-size: 0.82rem; }
+        /* Boutons larges et espacés : faciles à toucher. */
+        div[data-testid="stButton"] button { min-height: 2.8rem; }
+        div[data-testid="stVerticalBlock"] { gap: 0.7rem; }
+        div[data-testid="stCaptionContainer"] { line-height: 1.3; }
         /* 16 px évite que l'iPhone zoome à la saisie. */
         div[data-testid="stTextInput"] input { font-size: 16px; }
     }
@@ -1881,19 +1964,30 @@ with search_panel:
         settings_panel = st.container()
     with settings_panel:
         with st.container(key="search-profiles"):
-            for profile_key, profile_name, distance_from_route, isolation_radius in SEARCH_PROFILES:
-                st.button(
-                    profile_name,
-                    key=f"search-profile-{profile_key}",
-                    help=(
-                        f"Distance minimale aux routes : {distance_from_route} m. "
-                        f"Rayon de voisinage : {isolation_radius} m."
-                    ),
-                    on_click=apply_search_profile,
-                    args=(distance_from_route, isolation_radius),
-                    width="stretch",
-                    type="secondary",
-                )
+            # Sur téléphone, les trois niveaux tiennent sur une seule ligne.
+            if IS_MOBILE:
+                profile_slots = st.columns(len(SEARCH_PROFILES))
+            else:
+                profile_slots = [st.container() for _ in SEARCH_PROFILES]
+            for profile_slot, (
+                profile_key,
+                profile_name,
+                distance_from_route,
+                isolation_radius,
+            ) in zip(profile_slots, SEARCH_PROFILES):
+                with profile_slot:
+                    st.button(
+                        profile_name,
+                        key=f"search-profile-{profile_key}",
+                        help=(
+                            f"Distance minimale aux routes : {distance_from_route} m. "
+                            f"Rayon de voisinage : {isolation_radius} m."
+                        ),
+                        on_click=apply_search_profile,
+                        args=(distance_from_route, isolation_radius),
+                        width="stretch",
+                        type="secondary",
+                    )
         dist_route_val = st.slider(
             "Distance aux routes (m)",
             0,
