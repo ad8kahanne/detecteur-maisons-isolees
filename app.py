@@ -1,8 +1,10 @@
 import base64
 import copy
+import datetime
 import html
 import hashlib
 import json
+import math
 import os
 import pickle
 import queue
@@ -15,6 +17,7 @@ import warnings
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 import folium
 import geopandas as gpd
@@ -98,7 +101,14 @@ PERSISTENT_SCAN_CACHE_DIR = Path(__file__).resolve().parent / "cache" / "scans"
 SCAN_CACHE_VERSION = 3
 SCAN_CACHE_MAX_AGE_S = 7 * 24 * 3600
 SCAN_CACHE_MAX_TOTAL_MB = 500
-MAP_BASE_VERSION = 4  # À incrémenter quand la carte de base change (invalide celle en session).
+MAP_BASE_VERSION = 5  # À incrémenter quand la carte de base change (invalide celle en session).
+# Favoris : fichier JSON sur le serveur, conservé d'une visite à l'autre.
+# HAVEN_FAVORITES_PATH permet de le placer sur un disque persistant.
+FAVORITES_PATH = Path(
+    os.environ.get("HAVEN_FAVORITES_PATH")
+    or Path(__file__).resolve().parent / "data" / "favorites.json"
+)
+GOOGLE_MAPS_MAX_STOPS = 10  # 9 étapes + la destination par lien (à vérifier sur mobile).
 
 # Bouton flottant (dans la page, hors de la carte) pour remonter à la recherche,
 # et défilement automatique vers la carte quand une recherche vient de finir.
@@ -234,6 +244,7 @@ def new_session_scan(scan_data, boundary):
         "filter_settings": None,
         "last_res": None,
         "scan_stats": None,
+        "prepared": None,  # empreintes préparées : session seulement, jamais sur disque
     }
 
 
@@ -250,7 +261,6 @@ def write_pickle_atomically(target_path, payload):
     temporary_path = None
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        prune_scan_cache()
         with tempfile.NamedTemporaryFile(
             mode="wb",
             prefix=".scan-cache-",
@@ -260,7 +270,7 @@ def write_pickle_atomically(target_path, payload):
             temporary_path = Path(cache_file.name)
             pickle.dump(payload, cache_file, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(temporary_path, target_path)
-        prune_scan_cache()  # La limite de taille inclut le nouveau fichier.
+        prune_scan_cache()  # Un seul passage, nouveau fichier inclus.
     except (OSError, pickle.PicklingError, TypeError) as exc:
         st.error(f"Impossible d'enregistrer le cache de cette recherche : {exc}")
     finally:
@@ -280,6 +290,155 @@ def save_persistent_scan_cache(city_key, scan):
             "scan": {"scan_data": scan["scan_data"], "boundary": scan["boundary"]},
         },
     )
+
+
+@st.cache_resource(show_spinner=False)
+def get_favorites_lock():
+    """Un seul écrivain à la fois pour le fichier des favoris, toutes sessions confondues."""
+    return threading.Lock()
+
+
+def read_favorites_file():
+    """Favoris enregistrés sur le serveur. Lève OSError si le fichier est inaccessible."""
+    try:
+        with FAVORITES_PATH.open(encoding="utf-8") as favorites_file:
+            saved = json.load(favorites_file)
+    except FileNotFoundError:
+        return []
+    except ValueError:
+        # Fichier corrompu : mis de côté pour ne pas être écrasé sans trace.
+        try:
+            os.replace(FAVORITES_PATH, FAVORITES_PATH.with_suffix(".corrupt"))
+        except OSError:
+            pass
+        return []
+    if not isinstance(saved, list):
+        return []
+    return [
+        item for item in saved
+        if isinstance(item, dict)
+        and isinstance(item.get("id"), str)
+        and isinstance(item.get("lat"), (int, float))
+        and isinstance(item.get("lon"), (int, float))
+    ]
+
+
+def write_favorites_file(favorites):
+    """Écriture atomique. Lève OSError en cas d'échec."""
+    temporary_path = None
+    try:
+        FAVORITES_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=".favorites-",
+            dir=FAVORITES_PATH.parent,
+            delete=False,
+        ) as favorites_file:
+            temporary_path = Path(favorites_file.name)
+            json.dump(favorites, favorites_file, ensure_ascii=False, indent=1)
+        os.replace(temporary_path, FAVORITES_PATH)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            try:
+                temporary_path.unlink()
+            except OSError:
+                pass
+
+
+def load_favorites():
+    """Favoris au démarrage d'une session : (liste, message d'erreur)."""
+    try:
+        return read_favorites_file(), ""
+    except OSError as exc:
+        return [], f"lecture impossible ({exc})"
+
+
+def mutate_favorites(mutator):
+    """Relit le fichier, applique `mutator`, réécrit. Renvoie (favoris, erreur).
+
+    Aucun appel st.* ici : l'appelant affiche l'erreur. En cas d'échec, favoris = None.
+    """
+    with get_favorites_lock():
+        try:
+            favorites = read_favorites_file()
+            mutator(favorites)
+            write_favorites_file(favorites)
+        except OSError as exc:
+            return None, str(exc)
+    return favorites, ""
+
+
+def favorite_id(lat, lon):
+    """Identifiant stable d'un lieu : ses coordonnées (≈ 1 m), indépendantes des filtres."""
+    return f"{lat:.5f},{lon:.5f}"
+
+
+def favorite_from_row(row, centroid, commune_label):
+    return {
+        "id": favorite_id(centroid.y, centroid.x),
+        "lat": round(float(centroid.y), 6),
+        "lon": round(float(centroid.x), 6),
+        "commune": commune_label,
+        "type": str(row["type_bati"]),
+        "surface": int(row["surface_m2"]),
+        "ruine": bool(row["en_ruine"]),
+        "added": datetime.date.today().isoformat(),
+    }
+
+
+def format_added_date(iso_date):
+    try:
+        return datetime.date.fromisoformat(iso_date).strftime("%d/%m/%Y")
+    except (TypeError, ValueError):
+        return ""
+
+
+def order_favorites_for_tour(favorites, start=None):
+    """Ordre de visite par plus proche voisin (heuristique, pas un optimum)."""
+    remaining = list(favorites)
+    if not remaining:
+        return []
+
+    def distance(a, b):
+        mean_latitude = math.radians((a[0] + b[0]) / 2)
+        return math.hypot((b[1] - a[1]) * math.cos(mean_latitude), b[0] - a[0])
+
+    if start is not None:
+        start = (start[0], start[1])
+        first = min(remaining, key=lambda fav: distance(start, (fav["lat"], fav["lon"])))
+    else:
+        first = remaining[0]
+    remaining.remove(first)
+    ordered = [first]
+    while remaining:
+        last = (ordered[-1]["lat"], ordered[-1]["lon"])
+        nearest = min(remaining, key=lambda fav: distance(last, (fav["lat"], fav["lon"])))
+        remaining.remove(nearest)
+        ordered.append(nearest)
+    return ordered
+
+
+def google_maps_tour_urls(stops):
+    """Découpe la tournée en liens Google Maps chaînés : [(url, nombre d'arrêts), ...]."""
+    links = []
+    origin = None
+    for start in range(0, len(stops), GOOGLE_MAPS_MAX_STOPS):
+        leg = stops[start:start + GOOGLE_MAPS_MAX_STOPS]
+        destination = leg[-1]
+        params = [
+            "api=1",
+            "travelmode=driving",
+            f"destination={destination['lat']},{destination['lon']}",
+        ]
+        if origin is not None:
+            params.append(f"origin={origin}")  # sinon Google Maps part de la position actuelle
+        if len(leg) > 1:
+            waypoints = "|".join(f"{stop['lat']},{stop['lon']}" for stop in leg[:-1])
+            params.append("waypoints=" + quote(waypoints, safe=","))
+        links.append(("https://www.google.com/maps/dir/?" + "&".join(params), len(leg)))
+        origin = f"{destination['lat']},{destination['lon']}"
+    return links
 
 
 @contextmanager
@@ -867,10 +1026,18 @@ def drop_duplicate_features(layer):
     """Les emprises de communes voisines se recouvrent : un objet, une seule fois."""
     if layer.empty:
         return layer
-    keys = pd.DataFrame({"wkb": layer.geometry.to_wkb()}, index=layer.index)
+    geometry = layer.geometry
+    usable = geometry.notna() & ~geometry.is_empty
+    if not usable.all():
+        layer = layer.loc[usable]
+        if layer.empty:
+            return layer.reset_index(drop=True)
+    wkb = layer.geometry.to_wkb()  # octets exacts : aucune collision possible
     if "nature" in layer.columns:
-        keys["nature"] = layer["nature"]
-    return layer.loc[~keys.duplicated()].reset_index(drop=True)
+        duplicated = pd.DataFrame({"wkb": wkb, "nature": layer["nature"]}).duplicated()
+    else:
+        duplicated = wkb.duplicated()
+    return layer.loc[~duplicated.to_numpy()].reset_index(drop=True)
 
 
 def download_scan(commune_name, department_code, include_neighbors, status):
@@ -1022,7 +1189,11 @@ def prepare_footprints(bat_raw, routes_raw):
     )
     scan_stats["Bâtiments après fusion des empreintes contiguës"] = len(bat)
 
-    centroids_gdf = gpd.GeoDataFrame(geometry=bat.geometry.centroid, crs=bat.crs)
+    # Centroïdes calculés une seule fois : réutilisés par filter_scan_data.
+    centroids = bat.geometry.centroid
+    bat["cx"] = centroids.x.to_numpy()
+    bat["cy"] = centroids.y.to_numpy()
+    centroids_gdf = gpd.GeoDataFrame(geometry=centroids, crs=bat.crs)
     nearest = gpd.sjoin_nearest(centroids_gdf, routes, how="left", distance_col="d_route")
     bat["d_route"] = nearest.groupby(nearest.index)["d_route"].min()
 
@@ -1063,6 +1234,23 @@ def annotate_footprints(prepared, bat_raw):
     )
     bat["en_ruine"] = found["ruine"]
     return bat, scan_stats
+
+
+def get_prepared_footprints(scan_entry, scan_data):
+    """Partie lourde du filtrage, calculée une fois par jeu de données IGN.
+
+    `scan_entry` est l'entrée de scan_cache (ou None). Aucun appel st.* ici.
+    """
+    owns_scan = scan_entry is not None and scan_entry.get("scan_data") is scan_data
+    if owns_scan and scan_entry.get("prepared") is not None:
+        return scan_entry["prepared"]
+    prepared = annotate_footprints(
+        prepare_footprints(scan_data["bat_raw"], scan_data["routes_raw"]),
+        scan_data["bat_raw"],
+    )
+    if owns_scan:
+        scan_entry["prepared"] = prepared  # session seulement, jamais écrit sur disque
+    return prepared
 
 
 def filter_by_surface(results, scan_stats, surface_range):
@@ -1122,10 +1310,11 @@ def filter_scan_data(prepared, union_zone, dist_route_val, rayon_iso_val, taille
         scan_stats["Havens après filtre d'isolement"] = 0
         return gpd.GeoDataFrame(), scan_stats
 
-    coords_toutes = np.column_stack([
-        bat.geometry.centroid.x.to_numpy(),
-        bat.geometry.centroid.y.to_numpy(),
-    ])
+    if "cx" in bat.columns and "cy" in bat.columns:
+        coords_toutes = np.column_stack([bat["cx"].to_numpy(), bat["cy"].to_numpy()])
+    else:  # repli : données préparées sans centroïdes précalculés
+        centroids = bat.geometry.centroid
+        coords_toutes = np.column_stack([centroids.x.to_numpy(), centroids.y.to_numpy()])
     nn = NearestNeighbors(radius=rayon_iso_val, metric="euclidean")
     nn.fit(coords_toutes)
 
@@ -1209,6 +1398,7 @@ def filter_scan_data(prepared, union_zone, dist_route_val, rayon_iso_val, taille
     isolated_enough = np.asarray(isolated_enough, dtype=bool)
     scan_stats["Havens après filtre d'isolement"] = int(isolated_enough.sum())
     results = candidates[isolated_enough].copy().to_crs(epsg=4326)
+    results = results.drop(columns=["cx", "cy"], errors="ignore")
     return results, scan_stats
 
 
@@ -1257,6 +1447,10 @@ if 'surface_range' not in st.session_state:
     st.session_state.surface_range = (0, MAX_SURFACE_M2)
 if 'active_scan_state' not in st.session_state:
     st.session_state.active_scan_state = None
+if 'favorites' not in st.session_state:
+    _loaded_favorites, _favorites_error = load_favorites()
+    st.session_state.favorites = _loaded_favorites
+    st.session_state.favorites_error = _favorites_error
 
 
 def apply_search_profile(distance_from_route, isolation_radius):
@@ -1411,6 +1605,213 @@ def commune_search():
         st.rerun(scope="app")
 
 
+class HavenMarkerStyle(MacroElement):
+    """Style des repères en surbrillance. Template au niveau de la classe :
+    il n'est donc pas recopié par copy.deepcopy (comme les plugins folium)."""
+
+    _template = Template(
+        """
+        {% macro script(this, kwargs) %}
+        (function() {
+            const markerStyle = document.createElement("style");
+            markerStyle.textContent =
+                "@keyframes haven-highlight-pulse {"
+                + "0%, 100% { transform: scale(1); }"
+                + "50% { transform: scale(1.16); }"
+                + "}"
+                + ".haven-highlight-marker {"
+                + "animation: haven-highlight-pulse 1.4s ease-in-out infinite;"
+                + "transform-origin: center;"
+                + "}"
+                + "@media (prefers-reduced-motion: reduce) {"
+                + ".haven-highlight-marker { animation: none !important; }"
+                + "}";
+            document.head.appendChild(markerStyle);
+        })();
+        {% endmacro %}
+        """
+    )
+
+
+class HavenMobileMapHelpers(MacroElement):
+    """Sur téléphone, la carte est VERROUILLÉE par défaut : le doigt fait défiler la
+    page. Un bouton vert « Déplacer la carte » la déverrouille, puis « Terminé »
+    la reverrouille."""
+
+    _template = Template(
+        """
+        {% macro script(this, kwargs) %}
+        (function() {
+            var map = {{ this._parent.get_name() }};
+            var container = map.getContainer();
+
+            var hint = document.createElement("div");
+            hint.textContent =
+                "Pour d\\u00e9placer la carte, touchez le bouton vert";
+            hint.style.cssText =
+                "position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);"
+                + "z-index:1000;padding:10px 16px;border-radius:8px;"
+                + "background:rgba(17,24,39,.85);color:#fff;font:600 14px Arial;"
+                + "text-align:center;pointer-events:none;opacity:0;"
+                + "transition:opacity .25s;max-width:80%;";
+            container.appendChild(hint);
+
+            var control = L.DomUtil.create("div", "haven-lock-button");
+            control.setAttribute("role", "button");
+            control.style.cssText =
+                "padding:11px 16px;border-radius:22px;color:#fff;"
+                + "font:700 15px Arial,sans-serif;"
+                + "box-shadow:0 2px 8px rgba(0,0,0,.5);cursor:pointer;";
+
+            var unlocked = false;
+            function applyState() {
+                if (unlocked) {
+                    map.dragging.enable();
+                    container.style.touchAction = "none";
+                    control.textContent = "\\u2714 Termin\\u00e9";
+                    control.style.background = "#d32f2f";
+                } else {
+                    map.dragging.disable();
+                    container.style.touchAction = "pan-x pan-y";
+                    control.textContent = "\\u270B D\\u00e9placer la carte";
+                    control.style.background = "#15803d";
+                }
+            }
+            applyState();
+
+            var hideTimer = null;
+            container.addEventListener("touchmove", function(event) {
+                if (unlocked || event.touches.length !== 1) {
+                    return;
+                }
+                hint.style.opacity = "1";
+                clearTimeout(hideTimer);
+                hideTimer = setTimeout(function() {
+                    hint.style.opacity = "0";
+                }, 1500);
+            }, {passive: true});
+
+            var LockControl = L.Control.extend({
+                options: {position: "bottomright"},
+                onAdd: function() {
+                    L.DomEvent.disableClickPropagation(control);
+                    control.addEventListener("click", function() {
+                        unlocked = !unlocked;
+                        hint.style.opacity = "0";
+                        applyState();
+                    });
+                    return control;
+                }
+            });
+            new LockControl().addTo(map);
+        })();
+        {% endmacro %}
+        """
+    )
+
+
+def clone_base_map(base_map, shared_objects=()):
+    """Copie la carte de base en partageant les objets lourds et jamais modifiés."""
+    memo = {id(obj): obj for obj in shared_objects if obj is not None}
+    return copy.deepcopy(base_map, memo)
+
+
+def current_commune_label(city_key):
+    state = st.session_state.get("active_scan_state")
+    if isinstance(state, dict) and state.get("city_key") == city_key and state.get("commune_name"):
+        return state["commune_name"]
+    return city_key.split("|")[0].title()
+
+
+def add_favorite(favorite):
+    def mutator(items):
+        if all(item["id"] != favorite["id"] for item in items):
+            items.append(favorite)
+
+    favorites, error = mutate_favorites(mutator)
+    if favorites is not None:
+        st.session_state.favorites = favorites
+    st.session_state.favorites_error = error
+
+
+def remove_favorite(favorite_key):
+    def mutator(items):
+        items[:] = [item for item in items if item["id"] != favorite_key]
+
+    favorites, error = mutate_favorites(mutator)
+    if favorites is not None:
+        st.session_state.favorites = favorites
+    st.session_state.favorites_error = error
+
+
+def render_favorites_panel(scope, reference_center=None):
+    """Liste des favoris, avec export de la tournée vers Google Maps et Waze."""
+    favorites = st.session_state.favorites
+    error = st.session_state.get("favorites_error")
+    if not favorites and not error and scope == "welcome":
+        return
+    st.subheader(f"★ Mes favoris ({len(favorites)})")
+    if error:
+        st.warning(f"Enregistrement des favoris impossible : {error}")
+    if not favorites:
+        st.caption(
+            "Mettez un Haven en surbrillance sur la carte : il est enregistré ici "
+            "et conservé d'une visite à l'autre."
+        )
+        return
+
+    with st.container(key=f"favorites-{scope}", border=True):
+        for favorite in reversed(favorites):
+            lat, lon = favorite["lat"], favorite["lon"]
+            maps_url = f"https://www.google.com/maps/search/?api=1&query={lat},{lon}"
+            waze_url = f"https://waze.com/ul?ll={lat},{lon}&navigate=yes"
+            title = f"**{favorite.get('type', 'Bâtiment')}**"
+            if favorite.get("ruine"):
+                title += " · en ruine"
+            if favorite.get("surface"):
+                title += f" · {favorite['surface']} m²"
+            if favorite.get("commune"):
+                title += f" · {favorite['commune']}"
+            links = f"[Google Maps]({maps_url}) · [Waze]({waze_url})"
+            added = format_added_date(favorite.get("added"))
+            if added:
+                links += f" · ajouté le {added}"
+            key_id = re.sub(r"\W", "_", favorite["id"])
+            text_column, remove_column = st.columns([0.85, 0.15])
+            with text_column:
+                st.markdown(f"{title}  \n{links}")
+            with remove_column:
+                st.button(
+                    "✕",
+                    key=f"fav-remove-{scope}-{key_id}",
+                    help="Retirer des favoris",
+                    on_click=remove_favorite,
+                    args=(favorite["id"],),
+                    width="stretch",
+                )
+
+    ordered = order_favorites_for_tour(favorites, reference_center)
+    legs = google_maps_tour_urls(ordered)
+    for number, (url, count) in enumerate(legs, start=1):
+        stops = f"{count} arrêt" if count == 1 else f"{count} arrêts"
+        label = (
+            f"Itinéraire Google Maps · {stops}"
+            if len(legs) == 1
+            else f"Google Maps · tournée {number}/{len(legs)} ({stops})"
+        )
+        st.link_button(label, url, width="stretch")
+    first_stop = ordered[0]
+    st.link_button(
+        "Waze : premier arrêt de la tournée",
+        f"https://waze.com/ul?ll={first_stop['lat']},{first_stop['lon']}&navigate=yes",
+        width="stretch",
+    )
+    st.caption(
+        "Tournée ordonnée par proximité ; Google Maps part de votre position. "
+        "Waze n'accepte qu'une destination : utilisez le lien Waze de chaque lieu."
+    )
+
+
 def build_haven_base_map(commune_boundary, commune_center):
     map_widget = folium.Map(
         location=commune_center,
@@ -1472,114 +1873,17 @@ def build_haven_base_map(commune_boundary, commune_center):
     ).add_to(map_widget)
     folium.LayerControl(position="topright", collapsed=IS_MOBILE).add_to(map_widget)
 
-    haven_marker_style = MacroElement()
-    haven_marker_style._template = Template(
-        """
-        {% macro script(this, kwargs) %}
-        (function() {
-            const markerStyle = document.createElement("style");
-            markerStyle.textContent =
-                "@keyframes haven-highlight-pulse {"
-                + "0%, 100% { transform: scale(1); }"
-                + "50% { transform: scale(1.16); }"
-                + "}"
-                + ".haven-highlight-marker {"
-                + "animation: haven-highlight-pulse 1.4s ease-in-out infinite;"
-                + "transform-origin: center;"
-                + "}"
-                + "@media (prefers-reduced-motion: reduce) {"
-                + ".haven-highlight-marker { animation: none !important; }"
-                + "}";
-            document.head.appendChild(markerStyle);
-        })();
-        {% endmacro %}
-        """
-    )
-    map_widget.add_child(haven_marker_style)
+    map_widget.add_child(HavenMarkerStyle())
 
     if IS_MOBILE:
-        # Sur téléphone, la carte est VERROUILLÉE par défaut : le doigt fait défiler la
-        # page. Un bouton vert « Déplacer la carte » la déverrouille, puis « Terminé »
-        # la reverrouille.
-        mobile_map_helpers = MacroElement()
-        mobile_map_helpers._template = Template(
-            """
-            {% macro script(this, kwargs) %}
-            (function() {
-                var map = {{ this._parent.get_name() }};
-                var container = map.getContainer();
-
-                var hint = document.createElement("div");
-                hint.textContent =
-                    "Pour d\\u00e9placer la carte, touchez le bouton vert";
-                hint.style.cssText =
-                    "position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);"
-                    + "z-index:1000;padding:10px 16px;border-radius:8px;"
-                    + "background:rgba(17,24,39,.85);color:#fff;font:600 14px Arial;"
-                    + "text-align:center;pointer-events:none;opacity:0;"
-                    + "transition:opacity .25s;max-width:80%;";
-                container.appendChild(hint);
-
-                var control = L.DomUtil.create("div", "haven-lock-button");
-                control.setAttribute("role", "button");
-                control.style.cssText =
-                    "padding:11px 16px;border-radius:22px;color:#fff;"
-                    + "font:700 15px Arial,sans-serif;"
-                    + "box-shadow:0 2px 8px rgba(0,0,0,.5);cursor:pointer;";
-
-                var unlocked = false;
-                function applyState() {
-                    if (unlocked) {
-                        map.dragging.enable();
-                        container.style.touchAction = "none";
-                        control.textContent = "\\u2714 Termin\\u00e9";
-                        control.style.background = "#d32f2f";
-                    } else {
-                        map.dragging.disable();
-                        container.style.touchAction = "pan-x pan-y";
-                        control.textContent = "\\u270B D\\u00e9placer la carte";
-                        control.style.background = "#15803d";
-                    }
-                }
-                applyState();
-
-                var hideTimer = null;
-                container.addEventListener("touchmove", function(event) {
-                    if (unlocked || event.touches.length !== 1) {
-                        return;
-                    }
-                    hint.style.opacity = "1";
-                    clearTimeout(hideTimer);
-                    hideTimer = setTimeout(function() {
-                        hint.style.opacity = "0";
-                    }, 1500);
-                }, {passive: true});
-
-                var LockControl = L.Control.extend({
-                    options: {position: "bottomright"},
-                    onAdd: function() {
-                        L.DomEvent.disableClickPropagation(control);
-                        control.addEventListener("click", function() {
-                            unlocked = !unlocked;
-                            hint.style.opacity = "0";
-                            applyState();
-                        });
-                        return control;
-                    }
-                });
-                new LockControl().addTo(map);
-            })();
-            {% endmacro %}
-            """
-        )
-        map_widget.add_child(mobile_map_helpers)
+        map_widget.add_child(HavenMobileMapHelpers())
     return map_widget
 
 
 @st.fragment
 def display_haven_map(res, commune_boundary, commune_center, city_key):
     hidden_haven_ids = st.session_state.hidden_havens.get(city_key, set())
-    highlighted_haven_ids = st.session_state.highlighted_havens.get(city_key, set())
+    favorite_ids = {favorite["id"] for favorite in st.session_state.favorites}
     visible_res = res.loc[~res.index.isin(hidden_haven_ids)]
 
     # Repère pour le défilement automatique vers la carte (téléphone).
@@ -1624,7 +1928,7 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
             st.session_state.map_center or commune_center,
         )
         st.session_state.haven_map_base_key = map_base_key
-    map_widget = copy.deepcopy(st.session_state.haven_map_base)
+    map_widget = clone_base_map(st.session_state.haven_map_base, (commune_boundary,))
 
     result_layer = folium.FeatureGroup(name="Havens détectés")
     city_key_html = html.escape(city_key, quote=True)
@@ -1641,7 +1945,7 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
     reopen_haven_popup = st.session_state.reopen_haven_popup
     for i, (idx, row) in enumerate(visible_res.iterrows()):
         lat, lon = row.geometry.centroid.y, row.geometry.centroid.x
-        is_highlighted = idx in highlighted_haven_ids
+        is_highlighted = favorite_id(lat, lon) in favorite_ids  # surbrillance = favori
         highlight_action = "unhighlight" if is_highlighted else "highlight"
         highlight_label = (
             "Retirer la surbrillance"
@@ -1712,24 +2016,34 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
             if haven_id_text.isdecimal():
                 haven_id = int(haven_id_text)
                 st.session_state.last_highlight_action = map_action
-                city_highlighted_ids = st.session_state.highlighted_havens.setdefault(
-                    city_key,
-                    set(),
-                )
-                if should_highlight and haven_id not in city_highlighted_ids:
-                    city_highlighted_ids.add(haven_id)
-                    st.session_state.reopen_haven_popup = str(haven_id)
-                    st.rerun(scope="fragment")
-                if not should_highlight and haven_id in city_highlighted_ids:
-                    city_highlighted_ids.remove(haven_id)
-                    st.session_state.reopen_haven_popup = str(haven_id)
-                    st.rerun(scope="fragment")
+                if haven_id in res.index:
+                    haven_row = res.loc[haven_id]
+                    haven_centroid = haven_row.geometry.centroid
+                    haven_key = favorite_id(haven_centroid.y, haven_centroid.x)
+                    if should_highlight and haven_key not in favorite_ids:
+                        add_favorite(
+                            favorite_from_row(
+                                haven_row,
+                                haven_centroid,
+                                current_commune_label(city_key),
+                            )
+                        )
+                        st.session_state.reopen_haven_popup = str(haven_id)
+                        st.rerun(scope="fragment")
+                    if not should_highlight and haven_key in favorite_ids:
+                        remove_favorite(haven_key)
+                        st.session_state.reopen_haven_popup = str(haven_id)
+                        st.rerun(scope="fragment")
+
+    render_favorites_panel("map", commune_center)
 
 # --- STYLE CSS ---
 st.markdown("""
     <style>
     @import url("https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap");
     .block-container { padding-top: 3.5rem; max-width: 1280px; }
+    /* Espacement vertical resserré entre les éléments de la page. */
+    .block-container div[data-testid="stVerticalBlock"] { gap: 0.7rem; }
     .haven-hero {
         display: grid;
         grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
@@ -1740,8 +2054,8 @@ st.markdown("""
         overflow: hidden;
         margin-bottom: 0.5rem;
     }
-    .haven-hero-text { padding: 2.4rem 2.4rem 2.2rem; color: #ffffff; }
-    .haven-hero .haven-brand { font-size: 0.95rem; font-weight: 700; color: #bbf7d0; margin: 0 0 0.9rem; }
+    .haven-hero-text { padding: 1.9rem 2.2rem 1.8rem; color: #ffffff; }
+    .haven-hero .haven-brand { font-size: 0.95rem; font-weight: 700; color: #bbf7d0; margin: 0 0 0.7rem; }
     .haven-hero .haven-title {
         font-family: "Source Serif 4", Georgia, serif;
         font-size: clamp(1.7rem, 2.7vw, 2.5rem);
@@ -1749,7 +2063,7 @@ st.markdown("""
         line-height: 1.15;
         color: #ffffff;
         padding: 0;
-        margin: 0 0 1rem;
+        margin: 0 0 0.8rem;
     }
     .haven-hero p { font-size: 1.02rem; line-height: 1.55; color: #e7f5ee; max-width: 36rem; margin: 0; }
     .haven-hero > svg { display: block; width: 100%; height: 100%; min-height: 210px; }
@@ -1774,8 +2088,8 @@ st.markdown("""
     .haven-steps {
         display: grid;
         grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 1.8rem;
-        margin: 1.4rem 0 0.8rem;
+        gap: 1.4rem;
+        margin: 1rem 0 0.6rem;
         counter-reset: step;
     }
     .haven-steps div { border-top: 2px solid #15803d; padding-top: 0.8rem; counter-increment: step; }
@@ -1815,6 +2129,11 @@ st.markdown("""
         div.st-key-commune-suggestions div[data-testid="stColumn"] { min-width: 0 !important; }
         div.st-key-commune-suggestions div[data-testid="stColumn"]:first-child { flex: 1 1 auto !important; }
         div.st-key-commune-suggestions div[data-testid="stColumn"]:last-child { flex: 0 0 3rem !important; }
+        /* Favoris : la croix reste à côté du texte. */
+        div[class*="st-key-favorites-"] div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: 0.4rem; }
+        div[class*="st-key-favorites-"] div[data-testid="stColumn"] { min-width: 0 !important; }
+        div[class*="st-key-favorites-"] div[data-testid="stColumn"]:first-child { flex: 1 1 auto !important; }
+        div[class*="st-key-favorites-"] div[data-testid="stColumn"]:last-child { flex: 0 0 3rem !important; }
         /* Les trois niveaux d'isolement restent sur une seule ligne. */
         div.st-key-search-profiles div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: 0.3rem; }
         div.st-key-search-profiles div[data-testid="stColumn"] { min-width: 0 !important; flex: 1 1 0 !important; }
@@ -1926,7 +2245,7 @@ st.markdown("""
     section[data-testid="stSidebar"] div[data-testid="stSidebarUserContent"] {
         padding: 0.25rem 1rem 1rem;
     }
-    section[data-testid="stSidebar"] div[data-testid="stVerticalBlock"] { gap: 1rem; }
+    section[data-testid="stSidebar"] div[data-testid="stVerticalBlock"] { gap: 0.65rem; }
     section[data-testid="stSidebar"] h2 {
         font-size: 1.35rem; padding: 0 0 0.1rem; margin: 0;
     }
@@ -1940,6 +2259,36 @@ st.markdown("""
     section[data-testid="stSidebar"] div.st-key-commune-suggestions { margin-top: -0.4rem; }
     section[data-testid="stSidebar"] div.st-key-commune-suggestions div[data-testid="stVerticalBlock"] {
         gap: 0.2rem;
+    }
+    /* Plus d'air entre « Niveau d'isolement » et les trois boutons verts (ordinateur seulement). */
+    @media (min-width: 761px) {
+        section[data-testid="stSidebar"] div.st-key-search-profiles { margin-top: 0.8rem; }
+    }
+    /* --- Favoris --- */
+    div[class*="st-key-favorites-"] div[data-testid="stVerticalBlock"] { gap: 0.45rem; }
+    div[class*="st-key-favorites-"] p { margin: 0; line-height: 1.35; font-size: 0.92rem; }
+    div[class*="st-key-fav-remove-"] div[data-testid="stButton"] > button {
+        min-width: 2.4rem !important;
+        min-height: 2.4rem !important;
+        background: transparent !important;
+        color: #d32f2f !important;
+        border: 0 !important;
+        box-shadow: none !important;
+        padding: 0 !important;
+    }
+    div[class*="st-key-fav-remove-"] div[data-testid="stButton"] > button p {
+        color: #d32f2f !important;
+        font-size: 1.3rem !important;
+        font-weight: 700 !important;
+        line-height: 1 !important;
+    }
+    div[class*="st-key-fav-remove-"] div[data-testid="stButton"] > button:hover {
+        background: rgba(252, 165, 165, 0.12) !important;
+    }
+    a[data-testid="stBaseLinkButton-secondary"] {
+        border: 1.5px solid #15803d;
+        border-radius: 6px;
+        font-weight: 600;
     }
     </style>
 """, unsafe_allow_html=True)
@@ -2113,6 +2462,7 @@ map_slot = st.container()
 with welcome_slot:
     if show_welcome:
         render_welcome()
+        render_favorites_panel("welcome")
 
 # --- TÉLÉCHARGEMENT DES DONNÉES ---
 scan_from_suggestion = st.session_state.pop("scan_requested_for_app", False)
@@ -2235,18 +2585,12 @@ if st.session_state.scan_data is not None:
             center_on_results = st.session_state.scan_filter_settings is None
             with messages_slot, st.spinner("Mise à jour des résultats selon les filtres..."):
                 scan_data = st.session_state.scan_data
-                prepared_entry = st.session_state.get("prepared_scan")
-                if prepared_entry is None or prepared_entry[0] is not scan_data:
-                    prepared_entry = (
-                        scan_data,
-                        annotate_footprints(
-                            prepare_footprints(scan_data["bat_raw"], scan_data["routes_raw"]),
-                            scan_data["bat_raw"],
-                        ),
-                    )
-                    st.session_state.prepared_scan = prepared_entry
+                prepared = get_prepared_footprints(
+                    st.session_state.scan_cache.get(st.session_state.last_city),
+                    scan_data,
+                )
                 results, scan_stats = filter_scan_data(
-                    prepared_entry[1],
+                    prepared,
                     scan_data["union_zone"],
                     dist_route_val,
                     rayon_iso_val,

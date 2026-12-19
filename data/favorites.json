@@ -1,0 +1,52 @@
+[
+ {
+  "id": "45.08358,1.58299",
+  "lat": 45.08358,
+  "lon": 1.582993,
+  "commune": "Turenne",
+  "type": "Maison",
+  "surface": 69,
+  "ruine": false,
+  "added": "2026-12-19"
+ },
+ {
+  "id": "45.08128,1.57582",
+  "lat": 45.081284,
+  "lon": 1.57582,
+  "commune": "Turenne",
+  "type": "Usage non précisé",
+  "surface": 22,
+  "ruine": false,
+  "added": "2026-12-19"
+ },
+ {
+  "id": "45.12343,1.63027",
+  "lat": 45.123427,
+  "lon": 1.630275,
+  "commune": "Lanteuil",
+  "type": "Usage non précisé",
+  "surface": 177,
+  "ruine": false,
+  "added": "2026-12-19"
+ },
+ {
+  "id": "45.08843,1.61170",
+  "lat": 45.088431,
+  "lon": 1.611703,
+  "commune": "Lanteuil",
+  "type": "Usage non précisé",
+  "surface": 102,
+  "ruine": false,
+  "added": "2026-12-19"
+ },
+ {
+  "id": "45.07213,1.63825",
+  "lat": 45.07213,
+  "lon": 1.638254,
+  "commune": "Lanteuil",
+  "type": "Maison",
+  "surface": 98,
+  "ruine": false,
+  "added": "2026-12-19"
+ }
+]
