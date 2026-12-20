@@ -1,25 +1,5 @@
 [
  {
-  "id": "45.08358,1.58299",
-  "lat": 45.08358,
-  "lon": 1.582993,
-  "commune": "Turenne",
-  "type": "Maison",
-  "surface": 69,
-  "ruine": false,
-  "added": "2026-12-19"
- },
- {
-  "id": "45.08128,1.57582",
-  "lat": 45.081284,
-  "lon": 1.57582,
-  "commune": "Turenne",
-  "type": "Usage non précisé",
-  "surface": 22,
-  "ruine": false,
-  "added": "2026-12-19"
- },
- {
   "id": "45.12343,1.63027",
   "lat": 45.123427,
   "lon": 1.630275,
@@ -27,7 +7,8 @@
   "type": "Usage non précisé",
   "surface": 177,
   "ruine": false,
-  "added": "2026-12-19"
+  "added": "2026-12-19",
+  "name": "Grange dans les plaines déja (vu a photo)"
  },
  {
   "id": "45.08843,1.61170",
@@ -37,7 +18,8 @@
   "type": "Usage non précisé",
   "surface": 102,
   "ruine": false,
-  "added": "2026-12-19"
+  "added": "2026-12-19",
+  "name": "ruine probable"
  },
  {
   "id": "45.07213,1.63825",
@@ -47,6 +29,73 @@
   "type": "Maison",
   "surface": 98,
   "ruine": false,
-  "added": "2026-12-19"
+  "added": "2026-12-19",
+  "name": "habité mais cool"
+ },
+ {
+  "id": "45.10451,1.61463",
+  "lat": 45.104512,
+  "lon": 1.614629,
+  "commune": "Lagleygeolle",
+  "type": "Maison",
+  "surface": 74,
+  "ruine": false,
+  "added": "2026-12-20",
+  "name": "interessant mais dur d'acces"
+ },
+ {
+  "id": "45.08505,1.67360",
+  "lat": 45.085053,
+  "lon": 1.673597,
+  "commune": "Lagleygeolle",
+  "type": "Usage non précisé",
+  "surface": 32,
+  "ruine": false,
+  "added": "2026-12-20",
+  "name": "ruine probalbe"
+ },
+ {
+  "id": "45.06637,1.68374",
+  "lat": 45.066368,
+  "lon": 1.683738,
+  "commune": "Lagleygeolle",
+  "type": "Usage non précisé",
+  "surface": 125,
+  "ruine": false,
+  "added": "2026-12-20",
+  "name": "grand est en foret"
+ },
+ {
+  "id": "45.06585,1.68679",
+  "lat": 45.065847,
+  "lon": 1.686792,
+  "commune": "Lagleygeolle",
+  "type": "Maison",
+  "surface": 103,
+  "ruine": false,
+  "added": "2026-12-20",
+  "name": "grand et en foret"
+ },
+ {
+  "id": "45.03016,1.68364",
+  "lat": 45.030161,
+  "lon": 1.68364,
+  "commune": "Lagleygeolle",
+  "type": "Usage non précisé",
+  "surface": 237,
+  "ruine": false,
+  "added": "2026-12-20",
+  "name": "grange foret"
+ },
+ {
+  "id": "45.02648,1.67918",
+  "lat": 45.026478,
+  "lon": 1.679176,
+  "commune": "Lagleygeolle",
+  "type": "Maison",
+  "surface": 171,
+  "ruine": false,
+  "added": "2026-12-20",
+  "name": "maison abadonné foret"
  }
 ]

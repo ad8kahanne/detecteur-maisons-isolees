@@ -1442,7 +1442,7 @@ if 'dist_route_val' not in st.session_state:
 if 'rayon_iso_val' not in st.session_state:
     st.session_state.rayon_iso_val = 120
 if 'taille_groupe_max' not in st.session_state:
-    st.session_state.taille_groupe_max = 3
+    st.session_state.taille_groupe_max = 4
 if 'surface_range' not in st.session_state:
     st.session_state.surface_range = (0, MAX_SURFACE_M2)
 if 'active_scan_state' not in st.session_state:
@@ -1744,72 +1744,143 @@ def remove_favorite(favorite_key):
     st.session_state.favorites_error = error
 
 
+def rename_favorite(favorite_key, widget_key):
+    """Enregistre le nom saisi : il remplace uniquement le type (maison, grange...).
+
+    La surface et la commune restent toujours affichées à côté. Un champ vidé
+    rétablit le type d'origine.
+    """
+    new_name = " ".join(str(st.session_state.get(widget_key, "")).split())[:60]
+
+    def mutator(items):
+        for item in items:
+            if item["id"] == favorite_key:
+                if new_name:
+                    item["name"] = new_name
+                else:
+                    item.pop("name", None)
+
+    favorites, error = mutate_favorites(mutator)
+    if favorites is not None:
+        st.session_state.favorites = favorites
+    st.session_state.favorites_error = error
+
+
+def favorite_kind(favorite):
+    """Type d'origine du lieu : seule partie que l'on peut renommer."""
+    return favorite.get("type", "Bâtiment") + (" en ruine" if favorite.get("ruine") else "")
+
+
+def favorite_info(favorite):
+    """Surface et commune : toujours affichées, jamais renommables."""
+    parts = []
+    if favorite.get("surface"):
+        parts.append(f"{favorite['surface']} m²")
+    if favorite.get("commune"):
+        parts.append(favorite["commune"])
+    return " · ".join(parts)
+
+
 def render_favorites_panel(scope, reference_center=None):
-    """Liste des favoris, avec export de la tournée vers Google Maps et Waze."""
+    """Favoris compacts et renommables, avec export de la tournée vers Google Maps et Waze."""
     favorites = st.session_state.favorites
     error = st.session_state.get("favorites_error")
     if not favorites and not error and scope == "welcome":
         return
-    st.subheader(f"★ Mes favoris ({len(favorites)})")
-    if error:
-        st.warning(f"Enregistrement des favoris impossible : {error}")
-    if not favorites:
-        st.caption(
-            "Mettez un Haven en surbrillance sur la carte : il est enregistré ici "
-            "et conservé d'une visite à l'autre."
-        )
-        return
-
-    with st.container(key=f"favorites-{scope}", border=True):
-        for favorite in reversed(favorites):
-            lat, lon = favorite["lat"], favorite["lon"]
-            maps_url = f"https://www.google.com/maps/search/?api=1&query={lat},{lon}"
-            waze_url = f"https://waze.com/ul?ll={lat},{lon}&navigate=yes"
-            title = f"**{favorite.get('type', 'Bâtiment')}**"
-            if favorite.get("ruine"):
-                title += " · en ruine"
-            if favorite.get("surface"):
-                title += f" · {favorite['surface']} m²"
-            if favorite.get("commune"):
-                title += f" · {favorite['commune']}"
-            links = f"[Google Maps]({maps_url}) · [Waze]({waze_url})"
-            added = format_added_date(favorite.get("added"))
-            if added:
-                links += f" · ajouté le {added}"
-            key_id = re.sub(r"\W", "_", favorite["id"])
-            text_column, remove_column = st.columns([0.85, 0.15])
-            with text_column:
-                st.markdown(f"{title}  \n{links}")
-            with remove_column:
-                st.button(
-                    "✕",
-                    key=f"fav-remove-{scope}-{key_id}",
-                    help="Retirer des favoris",
-                    on_click=remove_favorite,
-                    args=(favorite["id"],),
-                    width="stretch",
+    # Libellé fixe : s'il changeait (compteur), le panneau se refermerait à chaque ajout/retrait.
+    with st.expander("★ Mes favoris", expanded=(scope == "welcome")):
+        with st.container(key=f"favpanel-{scope}", border=False):
+            if error:
+                st.warning(f"Enregistrement des favoris impossible : {error}")
+            if not favorites:
+                st.caption(
+                    "Mettez un Haven en surbrillance sur la carte : il est enregistré ici "
+                    "et conservé d'une visite à l'autre."
                 )
+                return
 
-    ordered = order_favorites_for_tour(favorites, reference_center)
-    legs = google_maps_tour_urls(ordered)
-    for number, (url, count) in enumerate(legs, start=1):
-        stops = f"{count} arrêt" if count == 1 else f"{count} arrêts"
-        label = (
-            f"Itinéraire Google Maps · {stops}"
-            if len(legs) == 1
-            else f"Google Maps · tournée {number}/{len(legs)} ({stops})"
-        )
-        st.link_button(label, url, width="stretch")
-    first_stop = ordered[0]
-    st.link_button(
-        "Waze : premier arrêt de la tournée",
-        f"https://waze.com/ul?ll={first_stop['lat']},{first_stop['lon']}&navigate=yes",
-        width="stretch",
-    )
-    st.caption(
-        "Tournée ordonnée par proximité ; Google Maps part de votre position. "
-        "Waze n'accepte qu'une destination : utilisez le lien Waze de chaque lieu."
-    )
+            st.caption(
+                "Le nom remplace seulement le type (maison, grange…) ; "
+                "la surface et la commune restent affichées."
+            )
+            with st.container(key=f"favorites-{scope}", border=False):
+                for favorite in reversed(favorites):
+                    lat, lon = favorite["lat"], favorite["lon"]
+                    maps_url = f"https://www.google.com/maps/search/?api=1&query={lat},{lon}"
+                    waze_url = f"https://waze.com/ul?ll={lat},{lon}&navigate=yes"
+                    key_id = re.sub(r"\W", "_", favorite["id"])
+                    name_key = f"fav-name-{scope}-{key_id}"
+                    name_column, info_column, links_column, remove_column = st.columns(
+                        [0.36, 0.28, 0.24, 0.12], vertical_alignment="center"
+                    )
+                    with name_column:
+                        st.text_input(
+                            "Nom du favori",
+                            value=favorite.get("name", ""),
+                            placeholder=favorite_kind(favorite),
+                            max_chars=60,
+                            key=name_key,
+                            label_visibility="collapsed",
+                            help=None,
+                            on_change=rename_favorite,
+                            args=(favorite["id"], name_key),
+                        )
+                    with info_column:
+                        info = html.escape(favorite_info(favorite))
+                        st.markdown(
+                            f'<div class="haven-fav-meta" title="{info}">{info}</div>',
+                            unsafe_allow_html=True,
+                        )
+                    with links_column:
+                        st.markdown(
+                            '<div class="haven-fav-links">'
+                            f'<a href="{maps_url}" target="_blank">Maps</a> · '
+                            f'<a href="{waze_url}" target="_blank">Waze</a></div>',
+                            unsafe_allow_html=True,
+                        )
+                    with remove_column:
+                        st.button(
+                            "✕",
+                            key=f"fav-remove-{scope}-{key_id}",
+                            help="Retirer des favoris",
+                            on_click=remove_favorite,
+                            args=(favorite["id"],),
+                            width="stretch",
+                        )
+
+            ordered = order_favorites_for_tour(favorites, reference_center)
+            legs = google_maps_tour_urls(ordered)
+            buttons = []
+            for number, (url, count) in enumerate(legs, start=1):
+                stops = f"{count} arrêt" if count == 1 else f"{count} arrêts"
+                label = (
+                    f"Google Maps · {stops}"
+                    if len(legs) == 1
+                    else f"Maps {number}/{len(legs)} · {stops}"
+                )
+                buttons.append(
+                    (
+                        label,
+                        url,
+                        "Tournée ordonnée par proximité, au départ de votre position. "
+                        "Au-delà de 10 arrêts, elle est découpée en plusieurs liens.",
+                    )
+                )
+            first_stop = ordered[0]
+            buttons.append(
+                (
+                    "Waze · 1er arrêt",
+                    f"https://waze.com/ul?ll={first_stop['lat']},{first_stop['lon']}&navigate=yes",
+                    "Waze n'accepte qu'une destination : utilisez le lien Waze de chaque lieu "
+                    "pour les suivants.",
+                )
+            )
+            with st.container(key=f"favtour-{scope}"):
+                for row_start in range(0, len(buttons), 2):
+                    row_buttons = buttons[row_start:row_start + 2]
+                    for column, (label, url, tip) in zip(st.columns(2), row_buttons):
+                        with column:
+                            st.link_button(label, url, help=tip, width="stretch")
 
 
 def build_haven_base_map(commune_boundary, commune_center):
@@ -1884,6 +1955,9 @@ def build_haven_base_map(commune_boundary, commune_center):
 def display_haven_map(res, commune_boundary, commune_center, city_key):
     hidden_haven_ids = st.session_state.hidden_havens.get(city_key, set())
     favorite_ids = {favorite["id"] for favorite in st.session_state.favorites}
+    favorite_names = {
+        favorite["id"]: favorite.get("name", "") for favorite in st.session_state.favorites
+    }
     visible_res = res.loc[~res.index.isin(hidden_haven_ids)]
 
     # Repère pour le défilement automatique vers la carte (téléphone).
@@ -1953,7 +2027,9 @@ def display_haven_map(res, commune_boundary, commune_center, city_key):
             else "Mettre en surbrillance"
         )
         ruin_label = " · en ruine" if row["en_ruine"] else ""
-        pop_html = f"""<div style='font-family:Arial; width:170px;'><b>HAVEN #{i+1}</b><br><b>{row['type_bati']}</b>{ruin_label}<br><small>{int(row['surface_m2'])} m² au sol · groupe de {int(row['taille_hameau'])} bât.</small><hr>
+        favorite_name = favorite_names.get(favorite_id(lat, lon), "")
+        name_html = f"<br><i>★ {html.escape(favorite_name)}</i>" if favorite_name else ""
+        pop_html = f"""<div style='font-family:Arial; width:170px;'><b>HAVEN #{i+1}</b><br><b>{row['type_bati']}</b>{ruin_label}{name_html}<br><small>{int(row['surface_m2'])} m² au sol · groupe de {int(row['taille_hameau'])} bât.</small><hr>
         <a href='https://www.google.com/maps/search/?api=1&query={lat},{lon}' target='_blank'>Ouvrir dans Google Maps</a><br>
         <a href='https://waze.com/ul?ll={lat},{lon}&navigate=yes' target='_blank'>Itinéraire Waze</a><br>
         <button type="button" onclick='{haven_action_onclick}' data-haven-action="{highlight_action}" data-haven-id="{idx}" data-city-key="{city_key_html}" style="margin-top:8px;padding:6px 10px;background:#facc15;color:#111827;border:0;border-radius:6px;cursor:pointer;font-weight:bold;width:100%;">{highlight_label}</button><br>
@@ -2129,11 +2205,17 @@ st.markdown("""
         div.st-key-commune-suggestions div[data-testid="stColumn"] { min-width: 0 !important; }
         div.st-key-commune-suggestions div[data-testid="stColumn"]:first-child { flex: 1 1 auto !important; }
         div.st-key-commune-suggestions div[data-testid="stColumn"]:last-child { flex: 0 0 3rem !important; }
-        /* Favoris : la croix reste à côté du texte. */
-        div[class*="st-key-favorites-"] div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: 0.4rem; }
+        /* Favoris : la croix reste à côté du nom. */
+        div[class*="st-key-favorites-"] div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: 0.3rem; }
         div[class*="st-key-favorites-"] div[data-testid="stColumn"] { min-width: 0 !important; }
-        div[class*="st-key-favorites-"] div[data-testid="stColumn"]:first-child { flex: 1 1 auto !important; }
-        div[class*="st-key-favorites-"] div[data-testid="stColumn"]:last-child { flex: 0 0 3rem !important; }
+        div[class*="st-key-favorites-"] div[data-testid="stColumn"]:first-child { flex: 1 1 0 !important; min-width: 5rem !important; }
+        div[class*="st-key-favorites-"] div[data-testid="stColumn"]:nth-child(2) { flex: 0 1 auto !important; }
+        div[class*="st-key-favorites-"] div[data-testid="stColumn"]:nth-child(3) { flex: 0 0 auto !important; }
+        div[class*="st-key-favorites-"] div[data-testid="stColumn"]:last-child { flex: 0 0 2rem !important; }
+        .haven-fav-meta, .haven-fav-links { font-size: 0.72rem; }
+        div[class*="st-key-favorites-"] div[data-testid="stTextInput"] input { font-size: 16px; }
+        div[class*="st-key-favtour-"] div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: 0.4rem; }
+        div[class*="st-key-favtour-"] div[data-testid="stColumn"] { min-width: 0 !important; }
         /* Les trois niveaux d'isolement restent sur une seule ligne. */
         div.st-key-search-profiles div[data-testid="stHorizontalBlock"] { flex-wrap: nowrap; gap: 0.3rem; }
         div.st-key-search-profiles div[data-testid="stColumn"] { min-width: 0 !important; flex: 1 1 0 !important; }
@@ -2264,12 +2346,36 @@ st.markdown("""
     @media (min-width: 761px) {
         section[data-testid="stSidebar"] div.st-key-search-profiles { margin-top: 0.8rem; }
     }
-    /* --- Favoris --- */
-    div[class*="st-key-favorites-"] div[data-testid="stVerticalBlock"] { gap: 0.45rem; }
-    div[class*="st-key-favorites-"] p { margin: 0; line-height: 1.35; font-size: 0.92rem; }
+    /* --- Favoris : très compacts (ces règles priment sur l'espacement général) --- */
+    div[class*="st-key-favpanel-"][data-testid="stVerticalBlock"],
+    div[class*="st-key-favpanel-"] div[data-testid="stVerticalBlock"],
+    div[class*="st-key-favorites-"][data-testid="stVerticalBlock"],
+    div[class*="st-key-favorites-"] div[data-testid="stVerticalBlock"] { gap: 0 !important; }
+    div[class*="st-key-favpanel-"][data-testid="stVerticalBlock"] { gap: 0.35rem !important; }
+    div[class*="st-key-favorites-"][data-testid="stVerticalBlock"] { gap: 0.2rem !important; }
+    div[class*="st-key-favorites-"] div[data-testid="stHorizontalBlock"] {
+        gap: 0.4rem !important; align-items: center;
+    }
+    div[class*="st-key-favorites-"] div[data-testid="stElementContainer"],
+    div[class*="st-key-favorites-"] div[data-testid="stColumn"] { margin: 0; padding: 0; }
+    div[class*="st-key-favorites-"] div[data-baseweb="input"] { min-height: 1.8rem; }
+    div[class*="st-key-favorites-"] input { padding: 0.15rem 0.5rem; font-size: 0.85rem; }
+    .haven-fav-meta, .haven-fav-links {
+        font-size: 0.82rem;
+        line-height: 1.2;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .haven-fav-meta { opacity: 0.85; }
+    div[class*="st-key-favtour-"] div[data-testid="stVerticalBlock"] { gap: 0.3rem; }
+    div[class*="st-key-favtour-"] { margin-top: 0.35rem; }
+    div[class*="st-key-favtour-"] a[data-testid="stBaseLinkButton-secondary"] { min-height: 2rem; padding: 0.2rem 0.5rem; }
+    div[class*="st-key-favtour-"] a[data-testid="stBaseLinkButton-secondary"] p { font-size: 0.85rem; }
     div[class*="st-key-fav-remove-"] div[data-testid="stButton"] > button {
-        min-width: 2.4rem !important;
-        min-height: 2.4rem !important;
+        min-width: 2.2rem !important;
+        min-height: 1.8rem !important;
+        height: 1.8rem !important;
         background: transparent !important;
         color: #d32f2f !important;
         border: 0 !important;
@@ -2278,7 +2384,7 @@ st.markdown("""
     }
     div[class*="st-key-fav-remove-"] div[data-testid="stButton"] > button p {
         color: #d32f2f !important;
-        font-size: 1.3rem !important;
+        font-size: 1.2rem !important;
         font-weight: 700 !important;
         line-height: 1 !important;
     }
